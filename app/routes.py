@@ -797,6 +797,8 @@ def _format_v1_message(thread_id: str, m: dict, index: int) -> dict:
         parts = [{"type": "context", **m["context_part"]}]
     elif m.get("run_part"):
         parts = [{"type": "run", **m["run_part"]}]
+    elif m.get("install_part"):
+        parts = [{"type": "install", **m["install_part"]}]
     else:
         parts = [{"type": "text", "text": m.get("text", "")}]
         if m.get("files_part"):
@@ -1124,13 +1126,27 @@ async def record_thread_run(
         client_message_id = body.get("client_message_id")
         parts = body.get("parts") or []
         run_parts = [p for p in parts if p.get("type") == "run"]
-        if len(run_parts) != 1:
-            return JSONResponse(status_code=400, content={"text": "Exactly one 'run' part is required."})
+        install_parts = [p for p in parts if p.get("type") == "install"]
+        if len(run_parts) + len(install_parts) != 1:
+            return JSONResponse(status_code=400, content={"text": "Exactly one 'run' or 'install' part is required."})
 
         if client_message_id:
             existing = mongo_db_manager.find_message_by_client_id(thread_id, auth.user_id, client_message_id)
             if existing:
                 return JSONResponse(status_code=200, content={"text": "Already recorded."})
+
+        if install_parts:
+            install_part = {k: v for k, v in install_parts[0].items() if k != "type"}
+            logger.info(
+                f"POST /v1/threads/{thread_id}/messages -- user={auth.user_id}, install_part={install_part!r}"
+            )
+            thread_doc = mongo_db_manager.append_message(
+                thread_id, auth.user_id, "system", "",
+                client_message_id=client_message_id,
+                install_part=install_part,
+            )
+            idx = thread_doc.get("message_count", 1) - 1
+            return JSONResponse(status_code=201, content=_format_v1_message(thread_id, thread_doc["messages"][-1], idx))
 
         run_part = {k: v for k, v in run_parts[0].items() if k != "type"}
         files_part = next((p for p in parts if p.get("type") == "files"), None)
