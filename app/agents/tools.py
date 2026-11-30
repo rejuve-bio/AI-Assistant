@@ -974,6 +974,11 @@ class ToolsMixin:
 
         install_id = response.get("id") or response.get("install_id")
         status = response.get("status", "installing")
+        if install_id and state.get("thread_id"):
+            self.store.append_message(
+                state["thread_id"], state["user_id"], "system", "",
+                install_part={"id": install_id, "status": status},
+            )
         return {
             "content": (
                 f"Started installing {owner}/{name} (install id={install_id}, status={status}). "
@@ -992,6 +997,17 @@ class ToolsMixin:
             return {"content": f"Couldn't check install {install_id}: {error}"}
 
         status = response.get("status")
+        if status in ("installed", "failed") and state.get("thread_id"):
+            install_part = {"id": install_id, "status": status}
+            if status == "installed":
+                install_part["tools"] = response.get("tools") or []
+            else:
+                install_part["error"] = response.get("error", "unknown error")
+            self.store.append_message(
+                state["thread_id"], state["user_id"], "system", "",
+                install_part=install_part,
+            )
+
         if status == "installed":
             tools = response.get("tools") or []
             lines = [f"- {t.get('name', t.get('id', '?'))} (id={t.get('id')})" for t in tools]
