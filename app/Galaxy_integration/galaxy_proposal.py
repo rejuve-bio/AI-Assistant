@@ -185,7 +185,12 @@ def _fill_inputs(
             and path in (other.get("when") or {})
             and _branch_applies(other, trial_branches)
         ]
-        if gated and all(other.get("matches") for other in gated):
+        any_branch_has_matches = any(
+            other.get("matches")
+            for other in inputs_schema
+            if other.get("type") in ("data", "data_collection") and path in (other.get("when") or {})
+        )
+        if (gated and all(other.get("matches") for other in gated)) or not any_branch_has_matches:
             filled[path] = inp["default"]
             for_branches[path] = inp["default"]
 
