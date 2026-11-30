@@ -1,5 +1,6 @@
 import logging
 import os
+import uuid
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -61,6 +62,26 @@ class GalaxyRunsAPI:
             "GET", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/search", token, params=params
         )
 
+    def toolshed_search(self, token: str, query: str) -> Dict[str, Any]:
+        return self._make_api_request(
+            "GET", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/toolshed/search", token, params={"q": query}
+        )
+
+    def install_tool(
+        self, token: str, owner: str, name: str, changeset_revision: Optional[str] = None
+    ) -> Dict[str, Any]:
+        data = {"owner": owner, "name": name, "client_request_id": str(uuid.uuid4())}
+        if changeset_revision:
+            data["changeset_revision"] = changeset_revision
+        return self._make_api_request(
+            "POST", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/installs", token, data=data
+        )
+
+    def get_install(self, token: str, install_id: str) -> Dict[str, Any]:
+        return self._make_api_request(
+            "GET", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/installs/{install_id}", token
+        )
+
     def describe(
         self, token: str, thread_id: str, target: Dict[str, Any], full: bool = False
     ) -> Dict[str, Any]:
@@ -81,6 +102,29 @@ class GalaxyRunsAPI:
         return self._make_api_request(
             "GET", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/runs/{run_id}", token
         )
+
+    def download_dataset_content(
+        self, token: str, dataset_id: str, max_bytes: int = 40000
+    ) -> Optional[str]:
+        if not GALAXY_RUNS_API_BASE_URL:
+            return None
+        url = f"{GALAXY_RUNS_API_BASE_URL}/v1/datasets/{dataset_id}/download"
+        headers = {"Authorization": f"Bearer {token}", "Range": f"bytes=0-{max_bytes - 1}"}
+        try:
+            response = requests.get(url, headers=headers, timeout=30)
+            if response.status_code in (404, 416):
+                return None
+            response.raise_for_status()
+            text = response.content.decode("utf-8", errors="replace")
+            if not text:
+                return None
+            bad_ratio = text.count("�") / len(text)
+            if bad_ratio > 0.01:
+                return None
+            return text
+        except requests.exceptions.RequestException as e:
+            logger.error(f"download_dataset_content({dataset_id}) failed: {e}")
+            return None
 
     def validate(
         self,

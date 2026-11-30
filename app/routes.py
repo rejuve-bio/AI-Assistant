@@ -755,6 +755,11 @@ def _build_proposal_title(data: dict, kind: Optional[str] = None) -> str:
         target = (data or {}).get("target") or {}
         return target.get("name") or target.get("id") or "A Galaxy run"
 
+    if kind == "galaxy-install":
+        name = (data or {}).get("name")
+        owner = (data or {}).get("owner")
+        return f"Install {owner}/{name}" if owner and name else "Install a Galaxy tool"
+
     if kind == "hypothesis-project":
         return (data or {}).get("project_name") or (data or {}).get("phenotype") or "A new hypothesis project"
 

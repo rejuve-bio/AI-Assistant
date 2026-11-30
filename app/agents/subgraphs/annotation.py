@@ -94,6 +94,7 @@ def build_annotation_subgraph(annotation_graph):
                 "annotation_response": {
                     "text": result.get("summary") or "",
                     "json_format": result.get("json_format"),
+                    "additional_branches": result.get("additional_branches"),
                     "validation_report": result.get("validation_report", {}),
                     "organism": result.get("organism", "human"),
                     "source": ANNOTATION_DB,
