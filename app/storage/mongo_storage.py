@@ -416,6 +416,7 @@ class MongoManager:
         client_message_id: str = None,
         context_part: dict = None,
         run_part: dict = None,
+        install_part: dict = None,
         files_part: list = None,
         quick_replies: list = None,
         proposals: list = None,
@@ -452,6 +453,8 @@ class MongoManager:
                 entry["context_part"] = context_part
             if run_part:
                 entry["run_part"] = run_part
+            if install_part:
+                entry["install_part"] = install_part
             if files_part:
                 entry["files_part"] = files_part
             if quick_replies:
