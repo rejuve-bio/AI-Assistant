@@ -16,6 +16,7 @@ from app.prompts.orchestrator_prompts import (
     BLOCKING_QUESTION_CHECK_PROMPT,
     ORCHESTRATOR_SYSTEM_PROMPT,
 )
+from app.rag.utils.galaxy_content import clean_galaxy_text, summarize_chunk
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,26 @@ class WorkflowMixin:
         workflow.add_edge("finalizer", END)
         return workflow
 
+    def _galaxy_output_preview(self, raw: str, char_budget: int = 3000) -> str:
+        text = raw
+        tag_density = (raw.count("<") + raw.count(">")) / max(len(raw), 1)
+        if tag_density > 0.02:
+            try:
+                from bs4 import BeautifulSoup
+                text = BeautifulSoup(raw, "html.parser").get_text(separator="\n", strip=True)
+            except Exception as e:
+                logger.warning(f"Couldn't strip markup from Galaxy output, falling back to raw: {e}")
+
+        text = clean_galaxy_text(text) or text
+        if len(text) <= char_budget:
+            return text
+        max_chunks = 5
+        chunks = self.rag.content_processor.chunk_text_recursive(text)[:max_chunks]
+        previous_summary = None
+        for chunk in chunks:
+            previous_summary = summarize_chunk(self.rag.llm, chunk, previous_summary)
+        return previous_summary or text[:char_budget]
+
     def _thread_resource_summaries(self, resources: list, token, user_id, thread_id) -> list:
         lines = []
         for r in resources:
@@ -56,16 +77,32 @@ class WorkflowMixin:
                 continue
 
             if kind == "file":
+                run_id = r.get("run")
+                if run_id:
+                    name = r.get("name") or rid
+                    run_note = f", output of run {run_id}"
+                    full_text = r.get("preview")
+                    if full_text is None:
+                        raw = self.galaxy_runs_api.download_dataset_content(token, rid)
+                        full_text = self._galaxy_output_preview(raw) if raw else ""
+                        self.store.set_resource_preview(thread_id, user_id, rid, full_text)
+                    if full_text:
+                        lines.append(f"- file {rid} ({name}{run_note}), content:\n{full_text}")
+                    else:
+                        lines.append(
+                            f"- file {rid} ({name}{run_note}): not a readable text format here, "
+                            "name only"
+                        )
+                    continue
                 looks_like_file_service = (
                     "summary" in r or r.get("content_type") is not None
-                    or r.get("size") is not None or "run" in r
+                    or r.get("size") is not None
                 )
                 if looks_like_file_service:
                     summary = r.get("summary") or self.file_service.get_summary(token, rid)
                     name = r.get("name") or (summary or {}).get("name") or rid
                     content_type = r.get("content_type") or (summary or {}).get("content_type") or ""
                     size = r.get("size") if r.get("size") is not None else (summary or {}).get("size")
-                    run_note = f", output of run {r['run']}" if r.get("run") else ""
                     if summary and summary.get("first_lines"):
                         cols = ", ".join(summary.get("columns") or []) or "none detected"
                         preview_lines = summary["first_lines"]
@@ -77,7 +114,7 @@ class WorkflowMixin:
                             full_text = self.file_service.get_content(token, rid)
                         if full_text:
                             lines.append(
-                                f"- file {rid} ({name}{run_note}), columns: {cols}, "
+                                f"- file {rid} ({name}), columns: {cols}, "
                                 f"{line_estimate} lines, full content:\n{full_text}"
                             )
                         else:
@@ -89,7 +126,7 @@ class WorkflowMixin:
                             )
                             preview_text = "\n".join(preview_lines)
                             lines.append(
-                                f"- file {rid} ({name}{run_note}), columns: {cols}, "
+                                f"- file {rid} ({name}), columns: {cols}, "
                                 f"~{line_estimate} lines{trunc}, content:\n{preview_text}"
                             )
                     else:
@@ -102,11 +139,11 @@ class WorkflowMixin:
                             else None
                         )
                         if full_text:
-                            lines.append(f"- file {rid} ({name}{run_note}), content:\n{full_text}")
+                            lines.append(f"- file {rid} ({name}), content:\n{full_text}")
                         else:
                             size_str = f"{size / 1024:.1f} KB" if isinstance(size, (int, float)) else "unknown size"
                             lines.append(
-                                f"- file {rid} ({name}{run_note}, {content_type or 'unknown type'}, "
+                                f"- file {rid} ({name}, {content_type or 'unknown type'}, "
                                 f"{size_str}): not a readable text format here, name/size only"
                             )
                     continue
@@ -306,26 +343,40 @@ class WorkflowMixin:
 
     @classmethod
     def _recent_messages(cls, messages: list) -> list:
-        """Caps the raw message history sent to the LLM to the most recent
-        turns -- older turns are already covered by the thread's running_summary
-        note injected in _seed(), so sending the full history every round isn't
-        needed and is what eventually overflows the model's context window.
-        Always cuts at a HumanMessage boundary (the start of a turn) so an
-        AIMessage's tool_calls and their ToolMessage results are never split."""
         human_idxs = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
         if len(human_idxs) <= cls._RECENT_TURNS:
             return messages
         start = human_idxs[-cls._RECENT_TURNS]
         return messages[start:]
 
+    _MAX_OLD_TOOL_CONTENT_CHARS = 4000
+    _NOTES_SPLIT = "\n\n(Note:"
+
     def _as_chat_messages(self, messages) -> list:
         converted = [{"role": "system", "content": ORCHESTRATOR_SYSTEM_PROMPT}]
-        for m in messages:
+        last_tool_idx = max(
+            (i for i, m in enumerate(messages) if isinstance(m, ToolMessage)), default=-1
+        )
+        last_human_idx = max(
+            (i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1
+        )
+        for i, m in enumerate(messages):
             if isinstance(m, HumanMessage):
-                converted.append({"role": "user", "content": m.content})
+                content = m.content
+                if i != last_human_idx and self._NOTES_SPLIT in content:
+                    content = content.split(self._NOTES_SPLIT, 1)[0]
+                converted.append({"role": "user", "content": content})
             elif isinstance(m, ToolMessage):
+                content = str(m.content)
+                if i != last_tool_idx and len(content) > self._MAX_OLD_TOOL_CONTENT_CHARS:
+                    omitted = len(content) - self._MAX_OLD_TOOL_CONTENT_CHARS
+                    content = (
+                        content[:self._MAX_OLD_TOOL_CONTENT_CHARS]
+                        + f"...[truncated, {omitted} more chars omitted -- call the tool "
+                        "again if the full result is still needed]"
+                    )
                 converted.append({
-                    "role": "tool", "tool_call_id": m.tool_call_id, "content": str(m.content),
+                    "role": "tool", "tool_call_id": m.tool_call_id, "content": content,
                 })
             elif isinstance(m, AIMessage):
                 entry = {"role": "assistant", "content": m.content or ""}
@@ -339,7 +390,6 @@ class WorkflowMixin:
         return converted
 
     def _orchestrator(self, state: AgentState) -> Dict[str, Any]:
-        """Decide the next step: call tool(s), or respond -- fresh, every turn."""
         iterations = state.get("loop_iterations", 0) + 1
         if iterations > MAX_TOOL_ROUNDS:
             logger.warning("Orchestrator hit the iteration cap — forcing a final answer")
@@ -413,12 +463,11 @@ class WorkflowMixin:
             return "finalizer"
         return [Send("run_tool", {**state, "current_tool_call": tc}) for tc in tool_calls]
 
-    # Tools whose real result depends on live thread state (e.g. which files
-    # are currently attached) that isn't captured in their own arguments --
-    # reusing a prior result for these by matching (name, arguments) alone is
-    # unsound, since the same arguments can mean something different once
-    # that outside state has changed. Never served from the prior-result cache.
-    _NEVER_CACHE = {"propose_galaxy_run", "galaxy_thread_files"}
+    _NEVER_CACHE = {
+        "propose_galaxy_run", "galaxy_thread_files",
+        "galaxy_search", "galaxy_toolshed_search",
+        "galaxy_install_tool", "galaxy_install_status",
+    }
 
     def _run_tool(self, state: AgentState) -> Dict[str, Any]:
         tc = state["current_tool_call"]
@@ -434,10 +483,6 @@ class WorkflowMixin:
             logger.warning(f"Rejected ungrounded tool call {name}({arguments}): {violation}")
             return {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=f"{UNRESOLVED_MARKER}{violation}")]}
 
-        # Only consider a cache hit from within the same window of recent
-        # turns the LLM actually sees (_recent_messages) -- matching against
-        # a call from outside that window would reuse a result the model has
-        # no visibility into and no basis for.
         prior_result = None if name in self._NEVER_CACHE else self._find_prior_tool_result(
             self._recent_messages(state.get("messages") or []), name, arguments
         )
@@ -499,10 +544,6 @@ class WorkflowMixin:
             and last.content.startswith(UNRESOLVED_MARKER)
         )
         if just_rejected:
-            # A rejected/failed tool call is never a final answer on its own --
-            # always give the orchestrator a chance to see why and react (e.g.
-            # ask_human), instead of silently falling back to unrelated older
-            # content when packaging the response.
             logger.info("[STEP] a tool call was rejected/errored -- routing back to the orchestrator instead of finalizing")
             return "orchestrator"
         if state.get("one_round_only") and state.get("loop_iterations", 0) <= 1:

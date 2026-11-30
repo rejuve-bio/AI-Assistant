@@ -624,6 +624,19 @@ class MongoManager:
         self.threads_collection.update_one({"thread_id": thread_id, "user_id": user_id}, update, upsert=True)
         logger.info(f"Thread {thread_id}: attached resource {kind}/{resource_id} to context.resources and generated_resources.")
 
+    def set_resource_preview(self, thread_id: str, user_id: str, resource_id: str, preview: str) -> None:
+        self.threads_collection.update_one(
+            {"thread_id": thread_id, "user_id": user_id},
+            {
+                "$set": {
+                    "context.resources.$[r1].preview": preview,
+                    "generated_resources.$[r2].preview": preview,
+                    "updated_at": datetime.utcnow(),
+                },
+            },
+            array_filters=[{"r1.id": resource_id}, {"r2.id": resource_id}],
+        )
+
     def set_thread_title(self, thread_id: str, user_id: str, title: Optional[str]) -> None:
         if title:
             self.threads_collection.update_one(
