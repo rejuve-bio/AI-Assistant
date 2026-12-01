@@ -252,3 +252,4 @@ def persist_token_usage(
                 )
         except Exception as e:
             logger.debug(f"Failed to update Redis token cache for user={user_id}: {e}")
+
