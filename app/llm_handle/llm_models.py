@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional
 from sentence_transformers import SentenceTransformer
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 
+from app.lib.token_tracker import record_llm_usage
+
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +200,52 @@ class LLMInterface:
         raise NotImplementedError("Subclasses must implement generate_with_tools")
 
 
+def _record_openai_usage(provider: Optional[str], model_name: Optional[str], response: Any) -> None:
+    """Extract and record token counts from an OpenAI-compatible response object."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return
+    record_llm_usage(
+        provider=provider,
+        model_name=model_name,
+        input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+        output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+        total_tokens=getattr(usage, "total_tokens", None),
+    )
+
+
+def record_gemini_response_usage(
+    provider: Optional[str], model_name: Optional[str], response: Any
+) -> None:
+    """Extract and record token counts from LangChain or Google GenAI response metadata."""
+    meta = getattr(response, "usage_metadata", None)
+    if meta is None:
+        return
+    if isinstance(meta, dict):
+        in_tok = meta.get("input_tokens") or meta.get("prompt_token_count") or 0
+        out_tok = meta.get("output_tokens") or meta.get("candidates_token_count") or 0
+        tot_tok = meta.get("total_tokens")
+        if tot_tok is None:
+            tot_tok = meta.get("total_token_count")
+    else:
+        in_tok = getattr(meta, "input_tokens", None)
+        if in_tok is None:
+            in_tok = getattr(meta, "prompt_token_count", 0) or 0
+        out_tok = getattr(meta, "output_tokens", None)
+        if out_tok is None:
+            out_tok = getattr(meta, "candidates_token_count", 0) or 0
+        tot_tok = getattr(meta, "total_tokens", None)
+        if tot_tok is None:
+            tot_tok = getattr(meta, "total_token_count", None)
+    record_llm_usage(
+        provider=provider,
+        model_name=model_name,
+        input_tokens=in_tok or 0,
+        output_tokens=out_tok or 0,
+        total_tokens=tot_tok,
+    )
+
+
 class LocalModel(LLMInterface):
     def __init__(self, model_name: str = None):
         self.model_name = model_name or os.getenv("LOCAL_MODEL", "gemma4")
@@ -222,6 +270,7 @@ class LocalModel(LLMInterface):
             temperature=0,
             max_tokens=1000,
         )
+        _record_openai_usage(self.model_provider, self.model_name, response)
         content = response.choices[0].message.content
         json_content = self._extract_json_from_codeblock(content)
         try:
@@ -234,6 +283,7 @@ class LocalModel(LLMInterface):
             model=self.model_name, messages=messages, tools=tools,
             tool_choice="auto", temperature=0,
         )
+        _record_openai_usage(self.model_provider, self.model_name, response)
         return _parse_openai_tool_calls(response.choices[0].message)
 
     def _extract_json_from_codeblock(self, content: str) -> str:
@@ -267,6 +317,7 @@ class OllamaModel(LLMInterface):
             temperature=0,
             max_tokens=1000,
         )
+        _record_openai_usage(self.model_provider, self.model_name, response)
         content = response.choices[0].message.content
         json_content = self._extract_json_from_codeblock(content)
         try:
@@ -279,6 +330,7 @@ class OllamaModel(LLMInterface):
             model=self.model_name, messages=messages, tools=tools,
             tool_choice="auto", temperature=0,
         )
+        _record_openai_usage(self.model_provider, self.model_name, response)
         return _parse_openai_tool_calls(response.choices[0].message)
 
     def _extract_json_from_codeblock(self, content: str) -> str:
@@ -297,6 +349,7 @@ class GeminiModel(LLMInterface):
             temperature=0,
         )
         self.model_provider = model_provider
+        self.model_name = model_name
 
     def generate(self, prompt: str, system_prompt=None, top_k=1) -> Dict[str, Any]:
         messages = []
@@ -305,6 +358,7 @@ class GeminiModel(LLMInterface):
         messages.append({"role": "user", "content": prompt})
 
         response = self.model.invoke(messages)
+        record_gemini_response_usage(self.model_provider, self.model_name, response)
         content = getattr(response, "content", response)
         json_content = self._extract_json_from_codeblock(content)
         try:
@@ -314,6 +368,7 @@ class GeminiModel(LLMInterface):
 
     def generate_with_tools(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> Dict[str, Any]:
         response = self.model.bind_tools(tools).invoke(messages)
+        record_gemini_response_usage(self.model_provider, self.model_name, response)
         tool_calls = [
             {"id": tc.get("id"), "name": tc.get("name"), "arguments": tc.get("args") or {}}
             for tc in (response.tool_calls or [])
@@ -354,6 +409,7 @@ class OpenAIModel(LLMInterface):
                 temperature=0,
                 max_tokens=1000,
             )
+        _record_openai_usage(self.model_provider, self.model_name, response)
         content = response.choices[0].message.content
         json_content = self._extract_json_from_codeblock(content)
         try:
@@ -366,6 +422,7 @@ class OpenAIModel(LLMInterface):
             model=self.model_name, messages=messages, tools=tools,
             tool_choice="auto", temperature=0,
         )
+        _record_openai_usage(self.model_provider, self.model_name, response)
         return _parse_openai_tool_calls(response.choices[0].message)
 
     def _extract_json_from_codeblock(self, content: str) -> str:
