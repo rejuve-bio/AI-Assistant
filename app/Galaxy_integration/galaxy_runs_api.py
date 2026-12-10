@@ -1,6 +1,5 @@
 import logging
 import os
-import uuid
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -65,16 +64,6 @@ class GalaxyRunsAPI:
     def toolshed_search(self, token: str, query: str) -> Dict[str, Any]:
         return self._make_api_request(
             "GET", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/toolshed/search", token, params={"q": query}
-        )
-
-    def install_tool(
-        self, token: str, owner: str, name: str, changeset_revision: Optional[str] = None
-    ) -> Dict[str, Any]:
-        data = {"owner": owner, "name": name, "client_request_id": str(uuid.uuid4())}
-        if changeset_revision:
-            data["changeset_revision"] = changeset_revision
-        return self._make_api_request(
-            "POST", f"{GALAXY_RUNS_API_BASE_URL}/v1/galaxy/installs", token, data=data
         )
 
     def get_install(self, token: str, install_id: str) -> Dict[str, Any]:
