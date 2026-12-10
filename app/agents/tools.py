@@ -196,47 +196,41 @@ TOOL_SPECS = [
             "not yet installed, an install-confirm card the user can act "
             "on. Tell the user plainly that installing a new tool can take "
             "a few minutes before they confirm -- never start describing "
-            "or proposing a run for a tool that isn't installed yet. If the "
-            "user then confirms in plain words (e.g. 'yes install it'), "
-            "call galaxy_install_tool next with that exact owner/name -- "
-            "do NOT just say you will and stop there."
+            "or proposing a run for a tool that isn't installed yet. "
+            "Results are ordered with the closest real name match for the "
+            "user's request first (flagged in its line when found) -- "
+            "install/propose THAT one, never a differently-named, broader "
+            "bundle/pipeline further down just because its description "
+            "sounds more detailed or complete; a rich-sounding description "
+            "for a whole pipeline does not mean it's the right match for a "
+            "request naming one specific, simple tool. The assistant never "
+            "triggers the install itself -- that card's own Install button "
+            "is the only real trigger (the platform calls "
+            "POST /v1/galaxy/installs directly). If the user confirms in "
+            "plain words instead of pressing it (e.g. 'yes install it'), "
+            "tell them plainly to press the card's Install button -- do "
+            "NOT claim you've started installing it, there is no tool call "
+            "that actually does that."
         ),
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "the tool name or keyword to search the ToolShed for -- normally the same query just given to galaxy_search"},
         }, "required": ["query"]},
     },
     {
-        "name": "galaxy_install_tool",
-        "description": (
-            "Start installing a ToolShed tool found by galaxy_toolshed_search. "
-            "Call this ONLY after the user has explicitly confirmed they want "
-            "THIS exact tool installed (e.g. 'yes install it', 'go ahead') -- "
-            "never call it right after just finding it in the ToolShed, and "
-            "never for a tool galaxy_search already found installed. Starts "
-            "the install and returns right away with an install id -- most "
-            "installs finish in under a minute but some take longer, so tell "
-            "the user it's in progress rather than assuming it's done, and "
-            "call galaxy_install_status later (e.g. when they ask if it's "
-            "ready) to check."
-        ),
-        "parameters": {"type": "object", "properties": {
-            "owner": {"type": "string", "description": "the tool's ToolShed owner, exactly as galaxy_toolshed_search returned it"},
-            "name": {"type": "string", "description": "the tool's ToolShed name, exactly as galaxy_toolshed_search returned it"},
-            "changeset_revision": {"type": "string", "description": "a specific version's changeset revision, only if the user asked for one other than the newest. Omit to install the newest version."},
-        }, "required": ["owner", "name"]},
-    },
-    {
         "name": "galaxy_install_status",
         "description": (
-            "Check progress on a tool install already started with "
-            "galaxy_install_tool. Call this when the user asks whether it's "
-            "done, or to check back on one that was still installing. Once "
-            "installed, use the real tool id this returns with galaxy_describe "
-            "next -- never guess a tool id from the earlier ToolShed listing, "
-            "the real installed id can differ."
+            "Check progress on a tool install the platform started via its "
+            "own Install button (never something this assistant triggers "
+            "itself). Call this when the user asks whether it's done, or "
+            "to check back on one that was still installing -- you'll "
+            "generally learn the install id from the thread's recorded "
+            "'install' part rather than from calling anything yourself. "
+            "Once installed, use the real tool id this returns with "
+            "galaxy_describe next -- never guess a tool id from an earlier "
+            "ToolShed listing, the real installed id can differ."
         ),
         "parameters": {"type": "object", "properties": {
-            "install_id": {"type": "string", "description": "the install id returned by galaxy_install_tool"},
+            "install_id": {"type": "string", "description": "the install id, from the thread's recorded install part"},
         }, "required": ["install_id"]},
     },
     {
@@ -330,7 +324,22 @@ TOOL_SPECS = [
             "card will look stuck re-asking the same thing forever. For a "
             "plain setting, only include a value the user explicitly "
             "named; leave the rest out so Galaxy's own default applies "
-            "silently. For a setting that CONTROLS A BRANCH (galaxy_describe "
+            "silently. If galaxy_describe shows a setting has NO usable "
+            "default (its \"default\" is null or an empty string -- this "
+            "happens for a few tools, e.g. Filtlong's length/quality "
+            "thresholds) and the user never said anything relevant to it "
+            "either, do NOT guess a value for it yourself -- a guessed value "
+            "(e.g. an arbitrary max_length) can silently produce a wrong "
+            "scientific result (dropping data the user actually wanted "
+            "kept) with no visible sign anything was guessed. Ask the user "
+            "which value they want instead, same as any other genuinely "
+            "missing input. When the tool result lists several options as "
+            "markdown bullets (lines starting with \"- \"), KEEP them as "
+            "actual markdown bullets in your own reply, copied as their own "
+            "lines -- do not rewrite them into one flowing sentence (e.g. "
+            "\"would you like X, Y, or Z\"); a real bulleted list, one "
+            "option per line, is what should render in the chat, not prose "
+            "that merely lists the same options inline. For a setting that CONTROLS A BRANCH (galaxy_describe "
             "shows other inputs as \"only applies when <this path>=<value>\"), "
             "you must decide and include a real value yourself even when "
             "the user never mentioned it -- an unset branch-controlling "
@@ -478,7 +487,6 @@ TOOL_RUNNERS = {
     "run_galaxy": "run_galaxy_tool",
     "galaxy_search": "run_galaxy_search",
     "galaxy_toolshed_search": "run_galaxy_toolshed_search",
-    "galaxy_install_tool": "run_galaxy_install_tool",
     "galaxy_install_status": "run_galaxy_install_status",
     "galaxy_describe": "run_galaxy_describe",
     "galaxy_thread_files": "run_galaxy_thread_files",
@@ -925,9 +933,25 @@ class ToolsMixin:
         if not items:
             return {"content": f"No ToolShed tool matched '{query}' either -- nothing installable for this."}
 
+        query_norm = re.sub(r"[^a-z0-9]", "", query.lower())
+
+        def _name_match_rank(item: Dict[str, Any]) -> int:
+            name_norm = re.sub(r"[^a-z0-9]", "", (item.get("name") or "").lower())
+            if not name_norm:
+                return 0
+            if name_norm == query_norm:
+                return 2
+            if name_norm in query_norm or query_norm in name_norm:
+                return 1
+            return 0
+
+        ranked = sorted(enumerate(items), key=lambda pair: (-_name_match_rank(pair[1]), pair[0]))
+        items = [item for _, item in ranked]
+        best_rank = _name_match_rank(items[0]) if items else 0
+
         lines = []
         proposals = []
-        for item in items:
+        for i, item in enumerate(items):
             owner = item.get("owner")
             name = item.get("name")
             version = item.get("changeset_revision")
@@ -937,8 +961,13 @@ class ToolsMixin:
                 f" -- an older version is already installed ({installed_revision})"
                 if installed_revision else (" -- already installed" if installed else "")
             )
+            match_note = (
+                " -- closest name match for what was asked, prefer this over a "
+                "differently-named bundle/pipeline below"
+                if i == 0 and best_rank > 0 else ""
+            )
             lines.append(
-                f"- {owner}/{name} (newest version={version}, tool ids={item.get('tool_ids')}){status_note}"
+                f"- {owner}/{name} (newest version={version}, tool ids={item.get('tool_ids')}){status_note}{match_note}"
             )
             if not installed:
                 proposals.append({
@@ -959,32 +988,6 @@ class ToolsMixin:
                 "the first time it's run:\n" + "\n".join(lines)
             ),
             "state_update": {"proposals": proposals} if proposals else {},
-        }
-
-    def run_galaxy_install_tool(self, arguments: Dict[str, Any], state: AgentState) -> Dict[str, Any]:
-        owner, name = arguments.get("owner"), arguments.get("name")
-        emit_to_user(user=state["user_id"], message=f"Installing {owner}/{name}...", thread_id=state.get("thread_id"))
-
-        response = self.galaxy_runs_api.install_tool(
-            state.get("token"), owner, name, arguments.get("changeset_revision")
-        )
-        error = self._galaxy_api_error(response)
-        if error:
-            return {"content": f"Couldn't start installing {owner}/{name}: {error}"}
-
-        install_id = response.get("id") or response.get("install_id")
-        status = response.get("status", "installing")
-        if install_id and state.get("thread_id"):
-            self.store.append_message(
-                state["thread_id"], state["user_id"], "system", "",
-                install_part={"id": install_id, "status": status},
-            )
-        return {
-            "content": (
-                f"Started installing {owner}/{name} (install id={install_id}, status={status}). "
-                "This can take a few minutes -- call galaxy_install_status with this id when "
-                "the user asks if it's ready."
-            )
         }
 
     def run_galaxy_install_status(self, arguments: Dict[str, Any], state: AgentState) -> Dict[str, Any]:
@@ -1139,13 +1142,16 @@ class ToolsMixin:
             "requested_values": arguments.get("requested_values") or {},
             "excluded_paths": arguments.get("excluded_paths") or [],
         }
+
         state_update = {}
         if response.get("proposals"):
-            state_update["proposals"] = [
-                {"kind": "galaxy", "data": data, "tool": "propose_galaxy_run", "arguments": tool_args}
-                for data in response["proposals"]
-            ]
-        elif response.get("json_format"):
+            ready = [data for data in response["proposals"] if not data.get("unresolved")]
+            if ready:
+                state_update["proposals"] = [
+                    {"kind": "galaxy", "data": data, "tool": "propose_galaxy_run", "arguments": tool_args}
+                    for data in ready
+                ]
+        elif response.get("json_format") and not response["json_format"].get("unresolved"):
             state_update["proposals"] = [{
                 "kind": "galaxy", "data": response["json_format"],
                 "tool": "propose_galaxy_run", "arguments": tool_args,
