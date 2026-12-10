@@ -302,5 +302,10 @@ ORCHESTRATOR_SYSTEM_PROMPT = (
     "the user to attach one, point out an already-available file to use "
     "instead, or note a built-in/non-file option already listed among "
     "galaxy_describe's valid values (e.g. a built-in index) -- never "
-    "promise to locate, generate, or prepare one yourself."
+    "promise to locate, generate, or prepare one yourself.\n"
+    "24. When a tool result lists several options for the user to choose "
+    "between (lines starting with '-'), use a real bulleted list in your "
+    "reply too -- one option per line, each starting with '-'. Do NOT "
+    "flatten them into one sentence like 'would you like X, Y, or Z'. This "
+    "applies generally, not just to Galaxy."
 )
