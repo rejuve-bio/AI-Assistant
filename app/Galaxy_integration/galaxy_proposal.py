@@ -41,6 +41,13 @@ _KNOWN_GROUP_REQUIREMENTS: Dict[str, List[Dict[str, Any]]] = {
 }
 
 
+def _strip_tool_version(tool_id: str) -> str:
+    if "/" not in tool_id:
+        return tool_id
+    base, last = tool_id.rsplit("/", 1)
+    return base if last[:1].isdigit() else tool_id
+
+
 def _is_group_value_active(value: Any) -> bool:
     if value is None or value is False:
         return False
@@ -294,7 +301,7 @@ def _propose_single_run(
                 filled.pop(path, None)
 
     group_reasons: Dict[str, str] = {}
-    tool_base_id = target.get("id", "").rsplit("/", 1)[0] if target.get("type") == "tool" else None
+    tool_base_id = _strip_tool_version(target.get("id", "")) if target.get("type") == "tool" else None
     for req in _KNOWN_GROUP_REQUIREMENTS.get(tool_base_id, []):
         if any(_is_group_value_active(filled.get(p)) for p in req["paths"]):
             continue
@@ -319,11 +326,11 @@ def _propose_single_run(
             "default": is_default,
         })
 
-    logger.info(
+    logger.debug(
         f"[galaxy-proposal] {target.get('id')} -- mcp defaults: "
         f"{ {inp.get('path'): inp.get('default') for inp in inputs_schema} }"
     )
-    logger.info(f"[galaxy-proposal] {target.get('id')} -- final resolved values: {filled}")
+    logger.debug(f"[galaxy-proposal] {target.get('id')} -- final resolved values: {filled}")
 
     data = {
         "target": described_target,
@@ -342,10 +349,10 @@ def _propose_single_run(
         label = inp.get("label", first) if inp else first
         reason = validation_errors.get(first)
         group_reason = group_reasons.get(first)
-        if group_reason:
-            text = f"{real_name}: {group_reason}\nWhich one would you like to use, and what value?"
-        elif reason:
+        if reason:
             text = f"{real_name}: {label} was rejected -- {reason} What should it be instead?"
+        elif group_reason:
+            text = f"{real_name}: {group_reason}\nWhich one would you like to use, and what value?"
         elif inp and inp.get("type") in ("data", "data_collection"):
             formats = inp.get("formats") or []
             formats_note = f" (accepted formats: {', '.join(formats)})" if formats else ""
@@ -401,12 +408,21 @@ def _normalize_requested_values(
         for inp in inputs_schema if inp.get("label")
     }
     normalized: Dict[str, Any] = {}
+    exact_paths: set = set()
+    remaining: Dict[str, Any] = {}
     for key, value in requested_values.items():
         if key in real_paths:
             normalized[key] = value
-            continue
+            exact_paths.add(key)
+        else:
+            remaining[key] = value
+
+    for key, value in remaining.items():
         by_label_match = by_label.get((key or "").strip().lower())
         if by_label_match:
+            if by_label_match in exact_paths:
+                logger.info(f"requested_values key {key!r} resolves to {by_label_match!r}, which already has an exact-path value -- keeping the exact one")
+                continue
             logger.info(f"requested_values key {key!r} isn't a real path -- remapped by label to {by_label_match!r}")
             normalized[by_label_match] = value
             continue
@@ -415,8 +431,12 @@ def _normalize_requested_values(
             if (inp.get("path") or "").rsplit("|", 1)[-1].strip().lower() == (key or "").strip().lower()
         ]
         if len(by_last_segment) == 1:
-            logger.info(f"requested_values key {key!r} isn't a real path -- remapped by last path segment to {by_last_segment[0]!r}")
-            normalized[by_last_segment[0]] = value
+            last_segment_match = by_last_segment[0]
+            if last_segment_match in exact_paths:
+                logger.info(f"requested_values key {key!r} resolves to {last_segment_match!r}, which already has an exact-path value -- keeping the exact one")
+                continue
+            logger.info(f"requested_values key {key!r} isn't a real path -- remapped by last path segment to {last_segment_match!r}")
+            normalized[last_segment_match] = value
             continue
         by_type = [
             inp.get("path") for inp in inputs_schema
@@ -496,6 +516,9 @@ def propose_galaxy_run(
         f"{'pair' if len(file_groups[0]) == 2 else 'file'} ({names}) -- "
         f"{ready} ready to run, {len(proposals) - ready} still need something."
     )
+    pending_notes = [r["text"] for r in results if r.get("json_format", {}).get("unresolved")]
+    if pending_notes:
+        text += "\n" + "\n".join(pending_notes)
     if leftover:
         text += f" {len(leftover)} other attached file(s) didn't match this tool's inputs and were left out."
     return {"text": text, "proposals": proposals}

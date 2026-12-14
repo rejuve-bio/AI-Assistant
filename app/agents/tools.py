@@ -934,11 +934,17 @@ class ToolsMixin:
             return {"content": f"No ToolShed tool matched '{query}' either -- nothing installable for this."}
 
         query_norm = re.sub(r"[^a-z0-9]", "", query.lower())
+        query_owner_raw, _, query_name_raw = query.partition("/")
+        query_owner_norm = re.sub(r"[^a-z0-9]", "", query_owner_raw.lower()) if query_name_raw else ""
+        query_name_norm = re.sub(r"[^a-z0-9]", "", query_name_raw.lower())
 
         def _name_match_rank(item: Dict[str, Any]) -> int:
             name_norm = re.sub(r"[^a-z0-9]", "", (item.get("name") or "").lower())
+            owner_norm = re.sub(r"[^a-z0-9]", "", (item.get("owner") or "").lower())
             if not name_norm:
                 return 0
+            if query_name_norm and name_norm == query_name_norm and (not query_owner_norm or owner_norm == query_owner_norm):
+                return 2
             if name_norm == query_norm:
                 return 2
             if name_norm in query_norm or query_norm in name_norm:
@@ -995,21 +1001,32 @@ class ToolsMixin:
         emit_to_user(user=state["user_id"], message="Checking the install's progress...", thread_id=state.get("thread_id"))
 
         response = self.galaxy_runs_api.get_install(state.get("token"), install_id)
-        error = self._galaxy_api_error(response)
-        if error:
-            return {"content": f"Couldn't check install {install_id}: {error}"}
+        status = response.get("status") if isinstance(response, dict) else None
+        if status not in ("installing", "installed", "failed"):
+            error = self._galaxy_api_error(response)
+            return {"content": f"Couldn't check install {install_id}: {error or 'unknown error'}"}
 
-        status = response.get("status")
         if status in ("installed", "failed") and state.get("thread_id"):
-            install_part = {"id": install_id, "status": status}
-            if status == "installed":
-                install_part["tools"] = response.get("tools") or []
-            else:
-                install_part["error"] = response.get("error", "unknown error")
-            self.store.append_message(
-                state["thread_id"], state["user_id"], "system", "",
-                install_part=install_part,
-            )
+            already_recorded = False
+            try:
+                doc = self.store.get_thread(state["thread_id"], state["user_id"]) or {}
+                already_recorded = any(
+                    (m.get("install_part") or {}).get("id") == install_id
+                    and (m.get("install_part") or {}).get("status") == status
+                    for m in doc.get("messages", [])
+                )
+            except Exception as e:
+                logger.warning(f"Could not check for an existing install record: {e}")
+            if not already_recorded:
+                install_part = {"id": install_id, "status": status}
+                if status == "installed":
+                    install_part["tools"] = response.get("tools") or []
+                else:
+                    install_part["error"] = response.get("error", "unknown error")
+                self.store.append_message(
+                    state["thread_id"], state["user_id"], "system", "",
+                    install_part=install_part,
+                )
 
         if status == "installed":
             tools = response.get("tools") or []
