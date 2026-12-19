@@ -69,7 +69,47 @@ def test_all_router_endpoints_present_in_openapi(openapi_spec):
         if method.lower() in {"get", "post", "put", "patch", "delete"}
     }
     assert expected == actual
-    assert len(actual) == 21
+
+
+def test_usage_parameters_and_daily_breakdown(openapi_spec):
+    spec, _ = openapi_spec
+    usage = spec["paths"]["/v1/usage"]["get"]
+    days = next(p for p in usage["parameters"] if p["name"] == "days")
+    assert days["in"] == "query" and not days["required"]
+    assert days["schema"]["default"] == 30
+    assert days["schema"]["minimum"] == 1
+    assert days["schema"]["maximum"] == 365
+
+    responses = usage["responses"]
+    assert {"200", "403", "422", "502"} <= responses.keys()
+    schema = responses["200"]["content"]["application/json"]["schema"]
+    assert schema["$ref"] == "#/components/schemas/UserTokenUsageResponse"
+    models = spec["components"]["schemas"]
+    fields = models["UserTokenUsageResponse"]["properties"]
+    for name in ("daily_limit", "remaining_tokens"):
+        assert {option["type"] for option in fields[name]["anyOf"]} == {"integer", "null"}
+    assert fields["today"]["$ref"] == "#/components/schemas/DailyTokenUsage"
+    assert fields["history"]["items"] == fields["today"]
+    by_model = models["DailyTokenUsage"]["properties"]["by_model"]
+    assert by_model["additionalProperties"]["$ref"] == "#/components/schemas/ModelTokenUsage"
+
+
+def test_quota_response_formats(openapi_spec):
+    spec, _ = openapi_spec
+    paths = spec["paths"]
+    for path, method in [("/query", "post"), ("/faq", "get")]:
+        response = paths[path][method]["responses"]["429"]
+        schema = response["content"]["application/json"]["schema"]
+        assert schema["$ref"] == "#/components/schemas/LegacyErrorResponse"
+
+    response = paths["/v1/query"]["post"]["responses"]["429"]
+    variants = response["content"]["application/json"]["schema"]["anyOf"]
+    assert {variant["$ref"] for variant in variants} == {
+        "#/components/schemas/TextErrorResponse",
+        "#/components/schemas/LegacyErrorResponse",
+    }
+    socket_error = spec["x-socketio"]["server_events"]["error"]
+    assert "daily token quota" in socket_error["description"]
 
 
 def test_bearer_security_applied_except_health_check(openapi_spec):

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Rejuve.Bio AI Assistant API",
-    "description": "Backend HTTP and real-time Socket.IO API for the Rejuve.Bio AI Assistant.\n\n## Authentication\nAll endpoints (except `GET /`) require a valid HS256 JWT in the `Authorization` header:\n`Authorization: Bearer <token>` (raw `<token>` without the `Bearer` prefix is also accepted by legacy clients).\nMissing or invalid tokens return HTTP `403` with `{\"text\": \"Token is missing!\"}` or `{\"text\": \"Token is invalid!\"}`.\n\n## Rate Limiting\nSlowAPI applies a default limit of **200 requests/minute** per client IP (returns HTTP `429` when exceeded).\n\n## Real-Time Socket.IO Protocol (`/socket.io/`)\nIn addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted at `/socket.io/` (`app/socket_manager.py`).\n\n### Connection & Authentication\n- **Path:** `/socket.io/`\n- **Header:** `Authorization: Bearer <token>` during the Socket.IO handshake. Invalid or missing tokens reject the connection (`connect` returns `false`).\n- On connect, the client is automatically joined to its personal room `{user_id}` and receives a `response` event: `{\"message\": \"Connected successfully\"}`.\n\n### Client -> Server Events\n| Event | Payload Schema | Behavior |\n| --- | --- | --- |\n| `connect` | Handshake `Authorization` header | Authenticates JWT, saves session, auto-joins `{user_id}`, emits `response`. |\n| `disconnect` | \u2014 | Leaves `{user_id}` room and cleans up session. |\n| `join_room` | `SocketJoinRoomPayload` (`{\"thread_id\": \"...\"}`) | Joins room `{user_id}:{thread_id}` (or `{user_id}` if omitted) and emits `response`. |\n| `question` | `SocketQuestionPayload` (`{\"question\": \"...\", \"thread_id\": \"...\"}`) | Acquires per-thread Redis lock, invokes the orchestrator, and emits progress `update` events followed by `response` (`status: \"completed\"`) to the room. |\n\n### Server -> Client Events\n| Event | Payload Schema | When Emitted |\n| --- | --- | --- |\n| `response` | `SocketResponseEvent` | On `connect`, `join_room`, busy rejection (`status: \"busy\"`), or final `question` completion (`status: \"completed\"`). |\n| `update` | `SocketUpdateEvent` | Intermediate progress/status updates streamed while processing a `question`. |\n| `error` | `SocketErrorEvent` | Validation errors (missing/empty `question`) or unhandled processing exceptions. |",
+    "description": "Backend HTTP and real-time Socket.IO API for the Rejuve.Bio AI Assistant.\n\n## Authentication\nAll endpoints (except `GET /`) require a valid HS256 JWT in the `Authorization` header:\n`Authorization: Bearer <token>` (raw `<token>` without the `Bearer` prefix is also accepted by legacy clients).\nMissing or invalid tokens return HTTP `403` with `{\"text\": \"Token is missing!\"}` or `{\"text\": \"Token is invalid!\"}`.\n\n## Rate limits and token usage\nSlowAPI limits each client IP to **200 HTTP requests per minute** by default. Exceeding this limit returns HTTP `429` with an `error` field.\n\nAn optional per-user token quota resets at midnight UTC. Check `GET /v1/usage` for the daily limit and remaining tokens.\nBoth fields are null when the quota is disabled. Once the quota is reached, `POST /v1/query` returns HTTP `429` with a `text` field.\n`POST /query` and `GET /faq?context=hypothesis` return HTTP `429` with an `error` field.\nSocket.IO questions emit an `error` event when the quota is reached.\n\n## Real-Time Socket.IO Protocol (`/socket.io/`)\nIn addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted at `/socket.io/` (`app/socket_manager.py`).\n\n### Connection & Authentication\n- **Path:** `/socket.io/`\n- **Header:** `Authorization: Bearer <token>` during the Socket.IO handshake. Invalid or missing tokens reject the connection (`connect` returns `false`).\n- On connect, the client is automatically joined to its personal room `{user_id}` and receives a `response` event: `{\"message\": \"Connected successfully\"}`.\n\n### Client -> Server Events\n| Event | Payload Schema | Behavior |\n| --- | --- | --- |\n| `connect` | Handshake `Authorization` header | Authenticates JWT, saves session, auto-joins `{user_id}`, emits `response`. |\n| `disconnect` | \u2014 | Leaves `{user_id}` room and cleans up session. |\n| `join_room` | `SocketJoinRoomPayload` (`{\"thread_id\": \"...\"}`) | Joins room `{user_id}:{thread_id}` (or `{user_id}` if omitted) and emits `response`. |\n| `question` | `SocketQuestionPayload` (`{\"question\": \"...\", \"thread_id\": \"...\"}`) | Acquires per-thread Redis lock, invokes the orchestrator, and emits progress `update` events followed by `response` (`status: \"completed\"`) to the room. |\n\n### Server -> Client Events\n| Event | Payload Schema | When Emitted |\n| --- | --- | --- |\n| `response` | `SocketResponseEvent` | On `connect`, `join_room`, busy rejection (`status: \"busy\"`), or final `question` completion (`status: \"completed\"`). |\n| `update` | `SocketUpdateEvent` | Intermediate progress/status updates streamed while processing a `question`. |\n| `error` | `SocketErrorEvent` | Missing or empty `question`, exhausted daily token quota, or processing exceptions. |",
     "version": "1.0.0"
   },
   "paths": {
@@ -71,6 +71,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LegacyBusyResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily token quota or IP rate limit reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LegacyErrorResponse"
                 }
               }
             }
@@ -660,6 +670,16 @@
           },
           "500": {
             "description": "Internal server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LegacyErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily token quota reached for `context=hypothesis`, or IP rate limit reached.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1374,6 +1394,24 @@
               }
             }
           },
+          "429": {
+            "description": "Daily token quota reached (`text`) or IP rate limit reached (`error`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TextErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LegacyErrorResponse"
+                    }
+                  ],
+                  "title": "Response 429 Post V1 Query V1 Query Post"
+                }
+              }
+            }
+          },
           "502": {
             "description": "Model or tool execution failure.",
             "content": {
@@ -1589,6 +1627,79 @@
           },
           "502": {
             "description": "Upstream storage or model error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "tags": [
+          "Usage v1"
+        ],
+        "summary": "Get the authenticated user's token usage and daily quota",
+        "description": "Return today's and recent daily token usage (plus configured daily quota, if any).",
+        "operationId": "get_user_usage_v1_usage_get",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 365,
+              "minimum": 1,
+              "description": "Maximum number of recorded UTC days to return, newest first.",
+              "default": 30,
+              "title": "Days"
+            },
+            "description": "Maximum number of recorded UTC days to return, newest first."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserTokenUsageResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing or invalid JWT token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Failed to retrieve token usage.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1866,6 +1977,74 @@
           "species"
         ],
         "title": "ContextPart"
+      },
+      "DailyTokenUsage": {
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Input Tokens"
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Output Tokens"
+          },
+          "total_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Tokens"
+          },
+          "llm_calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Llm Calls"
+          },
+          "date": {
+            "type": "string",
+            "format": "date",
+            "title": "Date",
+            "description": "UTC date of the usage totals."
+          },
+          "request_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Request Count"
+          },
+          "by_model": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelTokenUsage"
+            },
+            "type": "object",
+            "title": "By Model",
+            "description": "Usage by provider:model key, with dots and dollar signs replaced by underscores."
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At",
+            "description": "Last update in UTC, or null before the first recorded usage."
+          }
+        },
+        "type": "object",
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "total_tokens",
+          "llm_calls",
+          "date",
+          "request_count",
+          "by_model",
+          "updated_at"
+        ],
+        "title": "DailyTokenUsage"
       },
       "FaqAnswerResponse": {
         "properties": {
@@ -2377,6 +2556,38 @@
         ],
         "title": "MessageResponse",
         "description": "Simple confirmation message returned by legacy delete operations."
+      },
+      "ModelTokenUsage": {
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Input Tokens"
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Output Tokens"
+          },
+          "total_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Tokens"
+          },
+          "llm_calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Llm Calls"
+          }
+        },
+        "type": "object",
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "total_tokens",
+          "llm_calls"
+        ],
+        "title": "ModelTokenUsage"
       },
       "ProposalPart": {
         "properties": {
@@ -3008,6 +3219,60 @@
           "web_count"
         ],
         "title": "UserStatusDocumentsResponse"
+      },
+      "UserTokenUsageResponse": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id"
+          },
+          "daily_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Limit",
+            "description": "Daily token quota, or null when unlimited."
+          },
+          "remaining_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Tokens",
+            "description": "Tokens remaining today, or null when unlimited."
+          },
+          "today": {
+            "$ref": "#/components/schemas/DailyTokenUsage"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/DailyTokenUsage"
+            },
+            "type": "array",
+            "title": "History",
+            "description": "Recorded days, newest first, including today if available."
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id",
+          "daily_limit",
+          "remaining_tokens",
+          "today",
+          "history"
+        ],
+        "title": "UserTokenUsageResponse"
       },
       "V1FilesUploadErrorResponse": {
         "properties": {
@@ -3663,6 +3928,10 @@
       "description": "Threads v1 file upload and proposal-oriented query endpoints."
     },
     {
+      "name": "Usage v1",
+      "description": "Daily token usage and quota for the authenticated user."
+    },
+    {
       "name": "Legacy",
       "description": "Deprecated pre-v1 endpoints retained for backward compatibility."
     },
@@ -3713,7 +3982,8 @@
       "error": {
         "payload": {
           "$ref": "#/components/schemas/SocketErrorEvent"
-        }
+        },
+        "description": "Invalid question, exhausted daily token quota, or processing failure."
       }
     }
   }

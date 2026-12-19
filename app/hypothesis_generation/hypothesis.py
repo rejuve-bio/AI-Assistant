@@ -445,7 +445,7 @@ class HypothesisGeneration:
                              f"{'is' if total_files == 1 else 'are'} {total_files} GWAS file(s) "
                              f"available, here's one: **{recommended.get('phenotype') or recommended.get('filename', '?')}**"
                              f"{detail}."
-                             ) + attached_suffix,
+                             ),
                     "kind": "hypothesis-project",
                     "json_format": {
                         "gwas_file": recommended.get("filename") or recommended.get("id"),
@@ -528,4 +528,4 @@ class HypothesisGeneration:
                 "you from this project's own real data."
             )
 
-        return {"text": text + tissue_mismatch_note + attached_suffix, "json_format": data}
+        return {"text": text + tissue_mismatch_note, "json_format": data}

@@ -81,14 +81,19 @@ def _resolve_attached_gwas(
     attached_files: Optional[List[Dict[str, str]]],
     thread_resources: Optional[List[Dict[str, Any]]] = None,
 ) -> tuple:
-    pool = list(attached_files or [])
-    seen_ids = {f.get("id") for f in pool}
+    current = list(attached_files or [])
+    seen_ids = {f.get("id") for f in current}
+
+    ambient = []
     for r in (thread_resources or []):
+        if r.get("run"):
+            continue  
         name = r.get("name") or (r.get("summary") or {}).get("name")
         if r.get("kind") == "file" and name and r.get("id") not in seen_ids:
-            pool.append({"id": r["id"], "name": name})
+            ambient.append({"id": r["id"], "name": name})
             seen_ids.add(r.get("id"))
 
+    pool = current + ambient
     if not pool:
         return [], None
 
@@ -98,7 +103,7 @@ def _resolve_attached_gwas(
         if f.get("name") and accepted and any(f["name"].lower().endswith(ext) for ext in accepted)
     ]
     mismatched = [
-        f.get("name", "") for f in pool
+        f.get("name", "") for f in current
         if f.get("name") and accepted and not any(f["name"].lower().endswith(ext) for ext in accepted)
     ]
 

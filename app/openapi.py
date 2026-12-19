@@ -30,8 +30,13 @@ All endpoints (except `GET /`) require a valid HS256 JWT in the `Authorization` 
 `Authorization: Bearer <token>` (raw `<token>` without the `Bearer` prefix is also accepted by legacy clients).
 Missing or invalid tokens return HTTP `403` with `{"text": "Token is missing!"}` or `{"text": "Token is invalid!"}`.
 
-## Rate Limiting
-SlowAPI applies a default limit of **200 requests/minute** per client IP (returns HTTP `429` when exceeded).
+## Rate limits and token usage
+SlowAPI limits each client IP to **200 HTTP requests per minute** by default. Exceeding this limit returns HTTP `429` with an `error` field.
+
+An optional per-user token quota resets at midnight UTC. Check `GET /v1/usage` for the daily limit and remaining tokens.
+Both fields are null when the quota is disabled. Once the quota is reached, `POST /v1/query` returns HTTP `429` with a `text` field.
+`POST /query` and `GET /faq?context=hypothesis` return HTTP `429` with an `error` field.
+Socket.IO questions emit an `error` event when the quota is reached.
 
 ## Real-Time Socket.IO Protocol (`/socket.io/`)
 In addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted at `/socket.io/` (`app/socket_manager.py`).
@@ -54,7 +59,7 @@ In addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted
 | --- | --- | --- |
 | `response` | `SocketResponseEvent` | On `connect`, `join_room`, busy rejection (`status: "busy"`), or final `question` completion (`status: "completed"`). |
 | `update` | `SocketUpdateEvent` | Intermediate progress/status updates streamed while processing a `question`. |
-| `error` | `SocketErrorEvent` | Validation errors (missing/empty `question`) or unhandled processing exceptions. |
+| `error` | `SocketErrorEvent` | Missing or empty `question`, exhausted daily token quota, or processing exceptions. |
 """.strip()
 
 TAGS_METADATA = [
@@ -65,6 +70,10 @@ TAGS_METADATA = [
     {
         "name": "Query & Files v1",
         "description": "Threads v1 file upload and proposal-oriented query endpoints.",
+    },
+    {
+        "name": "Usage v1",
+        "description": "Daily token usage and quota for the authenticated user.",
     },
     {
         "name": "Legacy",
@@ -157,7 +166,10 @@ def _socketio_extension() -> Dict[str, Any]:
         "server_events": {
             "response": {"payload": schema_ref(SocketResponseEvent)},
             "update": {"payload": schema_ref(SocketUpdateEvent)},
-            "error": {"payload": schema_ref(SocketErrorEvent)},
+            "error": {
+                "payload": schema_ref(SocketErrorEvent),
+                "description": "Invalid question, exhausted daily token quota, or processing failure.",
+            },
         },
     }
 

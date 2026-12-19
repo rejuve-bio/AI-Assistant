@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import time
@@ -12,6 +13,47 @@ _PAIR_PATTERN = re.compile(
     r"^(?P<sample>.+?)[._-](?:R)?(?P<read>[12])(?P<suffix>\.[^.]+(?:\.gz)?)$",
     re.IGNORECASE,
 )
+
+_KNOWN_GROUP_REQUIREMENTS: Dict[str, List[Dict[str, Any]]] = {
+    "toolshed.g2.bx.psu.edu/repos/iuc/filtlong/filtlong": [
+        {
+            "paths": [
+                "output_thresholds|min_length", "output_thresholds|max_length",
+                "output_thresholds|target_bases", "output_thresholds|keep_percent",
+                "output_thresholds|min_mean_q", "output_thresholds|min_window_q",
+                "read_manipulation|trim", "read_manipulation|split",
+            ],
+            "reason": (
+                "needs at least one real filtering criterion -- setting "
+                "just ONE of the following is enough, not all of them:\n"
+                "- Minimum read length (example: 1000)\n"
+                "- Maximum read length (example: 100000)\n"
+                "- Target number of bases to keep (example: 500000000)\n"
+                "- Keep percentage (keep the best X% of reads, example: 90)\n"
+                "- Minimum mean quality (example: 10)\n"
+                "- Minimum window quality (example: 10)\n"
+                "- Trim non-k-mer-matching reads (yes/no)\n"
+                "- Split reads at N bases (example: 500)\n"
+                "Right now none of these are set, so Galaxy rejects the run."
+            ),
+        },
+    ],
+}
+
+
+def _strip_tool_version(tool_id: str) -> str:
+    if "/" not in tool_id:
+        return tool_id
+    base, last = tool_id.rsplit("/", 1)
+    return base if last[:1].isdigit() else tool_id
+
+
+def _is_group_value_active(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str) and value.strip() == "":
+        return False
+    return True
 
 
 def pair_attached_files(files: List[Dict[str, str]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
@@ -151,12 +193,13 @@ def _deliver_for_unresolved(
 def _fill_inputs(
     inputs_schema: List[Dict[str, Any]], requested_values: Dict[str, Any],
     excluded_paths: Optional[List[str]] = None,
-) -> Tuple[Dict[str, Any], List[str], List[Dict[str, str]], set]:
+) -> Tuple[Dict[str, Any], List[str], List[Dict[str, str]], set, set]:
     filled: Dict[str, Any] = dict(requested_values)
     unresolved: List[str] = []
     summary: List[Dict[str, str]] = []
     used_galaxy_ids: set = set()
     excluded = set(excluded_paths or [])
+    forced_defaults: set = set()
 
     data_gating_keys = {
         k for inp in inputs_schema if inp.get("type") in ("data", "data_collection")
@@ -185,7 +228,12 @@ def _fill_inputs(
             and path in (other.get("when") or {})
             and _branch_applies(other, trial_branches)
         ]
-        if gated and all(other.get("matches") for other in gated):
+        any_branch_has_matches = any(
+            other.get("matches")
+            for other in inputs_schema
+            if other.get("type") in ("data", "data_collection") and path in (other.get("when") or {})
+        )
+        if (gated and all(other.get("matches") for other in gated)) or not any_branch_has_matches:
             filled[path] = inp["default"]
             for_branches[path] = inp["default"]
 
@@ -213,8 +261,11 @@ def _fill_inputs(
             summary.append({"label": inp.get("label", path), "value": str(display)})
         elif required:
             unresolved.append(path)
+        elif "default" in inp:
+            filled[path] = inp["default"]
+            forced_defaults.add(path)
 
-    return filled, unresolved, summary, used_galaxy_ids
+    return filled, unresolved, summary, used_galaxy_ids, forced_defaults
 
 
 def _propose_single_run(
@@ -223,7 +274,7 @@ def _propose_single_run(
     file_service=None, uploaded_candidates: Optional[List[Dict[str, str]]] = None,
     excluded_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    filled, unresolved, summary, used_galaxy_ids = _fill_inputs(
+    filled, unresolved, summary, used_galaxy_ids, forced_defaults = _fill_inputs(
         inputs_schema, requested_values, excluded_paths=excluded_paths
     )
 
@@ -249,23 +300,37 @@ def _propose_single_run(
                 validation_errors[path] = message
                 filled.pop(path, None)
 
-    full_description = api.describe(token, thread_id, target, full=True)
+    group_reasons: Dict[str, str] = {}
+    tool_base_id = _strip_tool_version(target.get("id", "")) if target.get("type") == "tool" else None
+    for req in _KNOWN_GROUP_REQUIREMENTS.get(tool_base_id, []):
+        if any(_is_group_value_active(filled.get(p)) for p in req["paths"]):
+            continue
+        ask_path = req["paths"][0]
+        if ask_path not in unresolved:
+            unresolved.append(ask_path)
+        group_reasons[ask_path] = req["reason"]
+
     all_values: List[Dict[str, Any]] = []
     defaults_count = 0
-    if not (isinstance(full_description, dict) and full_description.get("error")):
-        for inp in full_description.get("inputs") or []:
-            path = inp.get("path")
-            is_default = path not in filled
-            if is_default:
-                defaults_count += 1
-            value = filled.get(path, inp.get("default"))
-            display = value.get("id") if isinstance(value, dict) else value
-            all_values.append({
-                "section": inp.get("section"),
-                "label": inp.get("label", path),
-                "value": display,
-                "default": is_default,
-            })
+    for inp in inputs_schema:
+        path = inp.get("path")
+        is_default = path not in filled or path in forced_defaults
+        if is_default:
+            defaults_count += 1
+        value = filled.get(path, inp.get("default"))
+        display = value.get("id") if isinstance(value, dict) else value
+        all_values.append({
+            "section": inp.get("section"),
+            "label": inp.get("label", path),
+            "value": display,
+            "default": is_default,
+        })
+
+    logger.debug(
+        f"[galaxy-proposal] {target.get('id')} -- mcp defaults: "
+        f"{ {inp.get('path'): inp.get('default') for inp in inputs_schema} }"
+    )
+    logger.debug(f"[galaxy-proposal] {target.get('id')} -- final resolved values: {filled}")
 
     data = {
         "target": described_target,
@@ -283,8 +348,11 @@ def _propose_single_run(
         inp = next((i for i in inputs_schema if i.get("path") == first), None)
         label = inp.get("label", first) if inp else first
         reason = validation_errors.get(first)
+        group_reason = group_reasons.get(first)
         if reason:
             text = f"{real_name}: {label} was rejected -- {reason} What should it be instead?"
+        elif group_reason:
+            text = f"{real_name}: {group_reason}\nWhich one would you like to use, and what value?"
         elif inp and inp.get("type") in ("data", "data_collection"):
             formats = inp.get("formats") or []
             formats_note = f" (accepted formats: {', '.join(formats)})" if formats else ""
@@ -340,14 +408,35 @@ def _normalize_requested_values(
         for inp in inputs_schema if inp.get("label")
     }
     normalized: Dict[str, Any] = {}
+    exact_paths: set = set()
+    remaining: Dict[str, Any] = {}
     for key, value in requested_values.items():
         if key in real_paths:
             normalized[key] = value
-            continue
+            exact_paths.add(key)
+        else:
+            remaining[key] = value
+
+    for key, value in remaining.items():
         by_label_match = by_label.get((key or "").strip().lower())
         if by_label_match:
+            if by_label_match in exact_paths:
+                logger.info(f"requested_values key {key!r} resolves to {by_label_match!r}, which already has an exact-path value -- keeping the exact one")
+                continue
             logger.info(f"requested_values key {key!r} isn't a real path -- remapped by label to {by_label_match!r}")
             normalized[by_label_match] = value
+            continue
+        by_last_segment = [
+            inp.get("path") for inp in inputs_schema
+            if (inp.get("path") or "").rsplit("|", 1)[-1].strip().lower() == (key or "").strip().lower()
+        ]
+        if len(by_last_segment) == 1:
+            last_segment_match = by_last_segment[0]
+            if last_segment_match in exact_paths:
+                logger.info(f"requested_values key {key!r} resolves to {last_segment_match!r}, which already has an exact-path value -- keeping the exact one")
+                continue
+            logger.info(f"requested_values key {key!r} isn't a real path -- remapped by last path segment to {last_segment_match!r}")
+            normalized[last_segment_match] = value
             continue
         by_type = [
             inp.get("path") for inp in inputs_schema
@@ -375,7 +464,7 @@ def propose_galaxy_run(
 ) -> Dict[str, Any]:
     target = _target_dict(target_type, target_id, target_version)
 
-    description = api.describe(token, thread_id, target)
+    description = api.describe(token, thread_id, target, full=True)
     if isinstance(description, dict) and description.get("error"):
         return {"text": f"Couldn't read {target_id}'s requirements: {description['error']}", "json_format": None}
 
@@ -427,6 +516,9 @@ def propose_galaxy_run(
         f"{'pair' if len(file_groups[0]) == 2 else 'file'} ({names}) -- "
         f"{ready} ready to run, {len(proposals) - ready} still need something."
     )
+    pending_notes = [r["text"] for r in results if r.get("json_format", {}).get("unresolved")]
+    if pending_notes:
+        text += "\n" + "\n".join(pending_notes)
     if leftover:
         text += f" {len(leftover)} other attached file(s) didn't match this tool's inputs and were left out."
     return {"text": text, "proposals": proposals}

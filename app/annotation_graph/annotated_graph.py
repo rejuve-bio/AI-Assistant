@@ -828,16 +828,26 @@ class Graph:
             node_id_to_label = {}
             node_lines = []
             failed_nodes = []
+            has_suggestion = False
             for n in nodes:
                 nid  = n.get("node_id", "")
                 ntype = n.get("type", "unknown")
                 props = n.get("properties", {})
                 prop_str = ", ".join(f"{k}: {v}" for k, v in props.items()) if props else "(no properties)"
                 if n.get("status") is False:
-                    reason = n.get("validation_error") or (
-                        f"could not be matched in the database: {n.get('not_validated')}"
-                        if n.get("not_validated") else "not found in the database"
+                    suggestion_pair = next(
+                        ((orig, sug) for orig, sug in (n.get("pending_substitutions") or {}).items() if sug),
+                        None,
                     )
+                    if suggestion_pair:
+                        orig, sug = suggestion_pair
+                        reason = f"'{orig}' not found, but the closest match is '{sug}' — needs your confirmation to use it"
+                        has_suggestion = True
+                    else:
+                        reason = n.get("validation_error") or (
+                            f"could not be matched in the database: {n.get('not_validated')}"
+                            if n.get("not_validated") else "not found in the database"
+                        )
                     failed_nodes.append(f"- {ntype} [{nid}]: {prop_str} — NOT FOUND: {reason}")
                 else:
                     node_lines.append(f"- {ntype} [{nid}]: {prop_str}")
@@ -875,6 +885,14 @@ class Graph:
                 "they should relate to the rest if they still want them included."
                 if disconnected_nodes else ""
             )
+            suggestion_instruction = (
+                " For any entity above whose reason names a closest match (phrased as 'not found, "
+                "but the closest match is ... needs your confirmation to use it'), actually offer that "
+                "substitution and ask the user to confirm it (e.g. \"I couldn't find 'X' -- did you mean "
+                "'Y'? Want me to use that instead?\") -- do not just report it as missing/not found with "
+                "nothing further, and do not silently assume the substitution without asking."
+                if has_suggestion else ""
+            )
             scope_instruction = (
                 f" IMPORTANT: this structure was built using only these source(s): {', '.join(thread_sources)}. "
                 "Compare the user's question to the structure above -- if they asked about something that "
@@ -893,7 +911,10 @@ class Graph:
             prompt = DESCRIBE_ANNOTATION_PROMPT.format(
                 query=query,
                 structure_summary=structure_summary,
-                failure_instruction=failure_instruction + disconnected_instruction + scope_instruction + unverified_instruction,
+                failure_instruction=(
+                    failure_instruction + disconnected_instruction + scope_instruction
+                    + unverified_instruction + suggestion_instruction
+                ),
                 organism=organism,
             )
             result = self.llm.generate(prompt)
@@ -912,6 +933,54 @@ class Graph:
                 "so the annotation structure is incomplete."
             )
         return "The annotation structure was built successfully."
+
+    @staticmethod
+    def _split_converging_structure(validated_json: dict) -> list:
+        nodes = validated_json.get("nodes") or []
+        predicates = validated_json.get("predicates") or []
+        node_by_id = {n.get("node_id"): n for n in nodes}
+
+        incoming = {}
+        for p in predicates:
+            incoming.setdefault(p.get("target"), []).append(p)
+        convergent = {nid: preds for nid, preds in incoming.items() if len(preds) > 1}
+        if len(convergent) != 1:
+            return [validated_json]
+
+        conv_node_id, conv_preds = next(iter(convergent.items()))
+
+        def closure(seed_ids: set, seed_preds: list, forward: bool) -> tuple:
+            node_ids = set(seed_ids)
+            preds = list(seed_preds)
+            changed = True
+            while changed:
+                changed = False
+                for p in predicates:
+                    near, far = (
+                        (p.get("source"), p.get("target")) if forward
+                        else (p.get("target"), p.get("source"))
+                    )
+                    if near in node_ids and p not in preds:
+                        preds.append(p)
+                        if far not in node_ids:
+                            node_ids.add(far)
+                            changed = True
+            return node_ids, preds
+
+        downstream_ids, downstream_preds = closure({conv_node_id}, [], forward=True)
+
+        branches = []
+        for conv_pred in conv_preds:
+            upstream_ids, upstream_preds = closure(
+                {conv_pred.get("source")}, [conv_pred], forward=False
+            )
+            branch_ids = upstream_ids | downstream_ids
+            branch_preds = upstream_preds + [p for p in downstream_preds if p not in upstream_preds]
+            branches.append({
+                "nodes": [node_by_id[nid] for nid in branch_ids if nid in node_by_id],
+                "predicates": branch_preds,
+            })
+        return branches
 
     def _build_confirmation_text(self, unconfirmed_nodes: list, sources: list = None) -> str:
         on_sources = ""
@@ -1184,7 +1253,50 @@ class Graph:
                     if validation["validation_report"].get("validation_status") != "failed":
                         initial_json = validation["updated_json"]
                     dropped = validation["validation_report"].get("removed_predicates") or []
-                    summary = self._describe_annotation_result(query, initial_json, organism=organism, thread_sources=thread_sources, unverified=unverified, disconnected_nodes=validation["validation_report"].get("disconnected_nodes"))
+                    disconnected_nodes = validation["validation_report"].get("disconnected_nodes")
+
+                    branches = self._split_converging_structure(initial_json)
+                    if len(branches) > 1:
+                        branch_summaries = [
+                            self._describe_annotation_result(
+                                query, b, organism=organism, thread_sources=thread_sources,
+                                unverified=unverified,
+                            )
+                            for b in branches
+                        ]
+                        summary = (
+                            "This needs to be shown as two separate structures rather than "
+                            "one -- a single node can't be shown satisfying facts from "
+                            "unrelated branches at once:\n\n"
+                            + "\n\n".join(
+                                f"**Structure {i + 1}:** {s}" for i, s in enumerate(branch_summaries)
+                            )
+                        )
+                        if dropped:
+                            parts = []
+                            for d in dropped:
+                                triple = f"{d['source']}-{d['type']}-{d['target']}"
+                                covering = self._sources_covering_predicate(organism, d['source'], d['type'], d['target']) if thread_sources else []
+                                parts.append(f"{triple} (add source: {', '.join(covering)})" if covering else triple)
+                            summary += (
+                                f"\n\n(Dropped {len(dropped)} relationship(s) not supported by the real schema"
+                                f"{' for your selected sources' if thread_sources else ''}: {'; '.join(parts)}.)"
+                            )
+                        return {
+                            "success": True,
+                            "proposal": True,
+                            "unverified": unverified,
+                            "summary": summary,
+                            "json_format": branches[0],
+                            "additional_branches": [
+                                {"summary": branch_summaries[i], "json_format": branches[i]}
+                                for i in range(1, len(branches))
+                            ],
+                            "organism": organism,
+                            "resource": {"id": None, "type": "annotation"},
+                        }
+
+                    summary = self._describe_annotation_result(query, initial_json, organism=organism, thread_sources=thread_sources, unverified=unverified, disconnected_nodes=disconnected_nodes)
                     if dropped:
                         parts = []
                         for d in dropped:
