@@ -1,6 +1,31 @@
-from typing import List, Optional
+from typing import Dict, List, Optional, Union
 
 from app.lib.auth import token_required, AuthContext
+from app.openapi import json_request_body, schema_ref
+from app.schemas import (
+    FaqAnswerResponse,
+    FaqIntroResponse,
+    FaqNotFoundResponse,
+    HypothesisFaqResponse,
+    LegacyBusyResponse,
+    LegacyErrorResponse,
+    LegacyHistoryEntry,
+    LegacyQueryResponse,
+    MessageResponse,
+    RecordThreadRunRequest,
+    RenameThreadRequest,
+    TextErrorResponse,
+    ThreadContextUpdateRequest,
+    ThreadDetail,
+    ThreadListResponse,
+    ThreadMessageListResponse,
+    UserStatusDocumentsResponse,
+    UserTokenUsageResponse,
+    V1FilesUploadErrorResponse,
+    V1FilesUploadResponse,
+    V1Message,
+    V1QueryRequest,
+)
 from app.lib.token_tracker import (
     check_daily_token_quota,
     get_daily_token_limit,
@@ -29,6 +54,23 @@ main_router = APIRouter()
 logger = logging.getLogger(__name__)
 
 AUDIO_MIME = "audio/mpeg"
+
+_AUTH_RESPONSES = {
+    403: {"model": TextErrorResponse, "description": "Missing or invalid JWT token."},
+}
+_V1_THREAD_ERROR_RESPONSES = {
+    **_AUTH_RESPONSES,
+    404: {"model": TextErrorResponse, "description": "Thread (or message) not found for this user."},
+    502: {"model": TextErrorResponse, "description": "Upstream storage or model error."},
+}
+_LEGACY_SERVER_ERROR_RESPONSES = {
+    **_AUTH_RESPONSES,
+    500: {"model": LegacyErrorResponse, "description": "Internal server error."},
+}
+_AUDIO_RESPONSE_SCHEMA = {
+    "description": "Generated MPEG audio stream.",
+    "content": {AUDIO_MIME: {"schema": {"type": "string", "format": "binary"}}},
+}
 
 _UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.IGNORECASE
@@ -156,48 +198,44 @@ def _dispatch_query(ai_assistant, question, json_query, uploaded_files, upload_r
     return JSONResponse(content=response)
 
 
-@main_router.post("/query")
+@main_router.post(
+    "/query",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Unified legacy query and PDF upload endpoint",
+    response_model=LegacyQueryResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        400: {"model": LegacyErrorResponse, "description": "Missing thread_id or missing input."},
+        404: {"model": TextErrorResponse, "description": "Thread belongs to a different user."},
+        409: {"model": LegacyBusyResponse, "description": "Thread is currently processing another request."},
+        429: {"model": LegacyErrorResponse, "description": "Daily token quota or IP rate limit reached."},
+        500: {"model": TextErrorResponse, "description": "Unhandled server error."},
+    },
+)
 def process_query(
     background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
-    question: Optional[str] = Form(None),
-    query: Optional[str] = Form(None),
-    context: str = Form("{}"),
-    json_query: Optional[str] = Form(None),
-    resume: Optional[str] = Form(None),
-    thread_id: Optional[str] = Form(None),
+    question: Optional[str] = Form(None, description="User question or free-text reply."),
+    query: Optional[str] = Form(None, description="Alias used when question is empty."),
+    context: str = Form("{}", description="JSON string with optional content_id, id, resource and url fields."),
+    json_query: Optional[str] = Form(None, description="Legacy JSON query string."),
+    resume: Optional[str] = Form(None, description="Exact value from a pending confirmation option."),
+    thread_id: Optional[str] = Form(None, description="Required for conversation turns. Reuse the ID on follow-ups."),
     client_message_id: Optional[str] = Form(None),
     uploaded_files: Optional[List[UploadFile]] = File(None),
 ):
-    """
-    Unified question answering endpoint for the Rejuve platform.
+    """The JWT identifies the user. Send a form with `thread_id` and a
+    `question` (alias `query`), `resume`, or `json_query`. For a pending
+    confirmation, send the selected `confirmation.options` value in `resume`.
+    Upload-only requests can omit `thread_id` and return the uploaded content IDs.
 
-    - Accepts form data.
-    - Required fields:
-        - user_id: The user's identifier (string).
-        - question: The user's question or prompt (string).
-        - context: JSON string with keys:
-            - id: For content queries, a list of content IDs; for other resources, a single ID.
-            - resource: The type of resource (e.g., 'content', 'annotation', 'hypothesis').
-        - graph, json_query: Optional, for advanced queries.
-        - resume: Optional. The exact `value` of a button clicked in response to a
-          `needs_confirmation` reply's `confirmation.options` (e.g. "confirm",
-          "reject", or a specific candidate name) — a deterministic, validated
-          answer to a pending confirmation. Mutually distinct from `question`:
-          free text always goes through `question` and is interpreted as before;
-          `resume` is only ever one of the exact offered option values.
-        - thread_id: REQUIRED. Which conversation this message belongs to — the
-          client picks it (e.g. a new UUID generated at "New Chat") and sends the
-          same value with every message in that conversation. Requests without it
-          are rejected with 400; there is deliberately no implicit fallback, so a
-          client can't silently end up with every conversation sharing one thread.
-          Scopes both the checkpointer (pause/resume state) and the durable
-          conversation thread (messages + tool-call references).
-    - For content queries (resource == 'content'), content_ids are extracted from context['id'].
-    - If content_ids are provided, answers are retrieved only from those content items. If omitted, any content_ids this thread has already
-      uploaded or referenced are recalled automatically; only a thread with no such history falls back to the general collection.
-    - Handles both user-uploaded content question answering and general knowledge queries.
+    The optional `context` field is a JSON string. Use `context.content_id`
+    for a document ID, a comma-separated string, or a list of IDs. When omitted,
+    the assistant can reuse documents already associated with the thread.
+    Use `context.id` for a graph or resource ID, `context.resource` for its kind,
+    and `context.url` for a URL or list of URLs.
     """
     try:
         user_id = auth.user_id
@@ -235,7 +273,21 @@ def process_query(
         return JSONResponse(status_code=500, content={"text": f"Error processing request: {e}"})
 
 
-@main_router.get("/user_status/documents/")
+@main_router.get(
+    "/user_status/documents/",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="List uploaded PDF and web documents for a user",
+    description=(
+        "Returns counts and metadata for the authenticated user's uploaded PDF and web documents. "
+        "The optional legacy GET form field `user_id` defaults to the JWT identity."
+    ),
+    response_model=UserStatusDocumentsResponse,
+    responses={
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        400: {"model": LegacyErrorResponse, "description": "Missing user_id."},
+    },
+)
 def user_status(
     auth: AuthContext = Depends(token_required),
     user_id: Optional[str] = Form(None),
@@ -305,7 +357,18 @@ def user_status(
         return JSONResponse(status_code=500, content={"error": f"Error getting user status: {str(e)}"})
 
 
-@main_router.delete("/clear_user_data")
+@main_router.delete(
+    "/clear_user_data",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Delete all stored documents, history, and Qdrant collection for a user",
+    description="The optional form field `user_id` defaults to the JWT identity.",
+    response_model=MessageResponse,
+    responses={
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        400: {"model": LegacyErrorResponse, "description": "Missing user_id."},
+    },
+)
 def clear_user_data(
     auth: AuthContext = Depends(token_required),
     qdrant_client=Depends(get_qdrant_client),
@@ -352,7 +415,19 @@ def clear_user_data(
         return JSONResponse(status_code=500, content={"error": f"Error clearing user data: {str(e)}"})
 
 
-@main_router.delete("/delete_content")
+@main_router.delete(
+    "/delete_content",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Delete a single uploaded PDF or web content item",
+    description="Send the required `content_id` and optional `content_type` (default `pdf`) as URL-encoded form fields.",
+    response_model=MessageResponse,
+    responses={
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        400: {"model": LegacyErrorResponse, "description": "Missing user_id or content_id."},
+        404: {"model": LegacyErrorResponse, "description": "Content not found for this user."},
+    },
+)
 def delete_content(
     auth: AuthContext = Depends(token_required),
     qdrant_client=Depends(get_qdrant_client),
@@ -394,7 +469,24 @@ def delete_content(
         return JSONResponse(status_code=500, content={"error": f"Error deleting content: {str(e)}"})
 
 
-@main_router.get("/audio/summary")
+@main_router.get(
+    "/audio/summary",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Generate or serve cached TTS audio for a content summary",
+    response_class=Response,
+    description=(
+        "Returns MPEG audio for a stored summary. Send `content_id` in an "
+        "`application/x-www-form-urlencoded` GET body. Swagger UI cannot send GET bodies. "
+        "Use an HTTP client that supports them. The form schema is in `x-legacy-form`."
+    ),
+    responses={
+        200: _AUDIO_RESPONSE_SCHEMA,
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        400: {"model": LegacyErrorResponse, "description": "Missing user_id or content_id."},
+        404: {"model": LegacyErrorResponse, "description": "Content or summary not found."},
+    },
+)
 def get_summary_audio(
     auth: AuthContext = Depends(token_required),
     content_id: Optional[str] = Form(None),
@@ -445,7 +537,24 @@ def get_summary_audio(
         return JSONResponse(status_code=500, content={"error": f"Error generating summary audio: {str(e)}"})
 
 
-@main_router.get("/audio/query")
+@main_router.get(
+    "/audio/query",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Generate or serve cached TTS audio for a historical query answer",
+    response_class=Response,
+    description=(
+        "Returns MPEG audio for a saved answer. Send `query_id` in an "
+        "`application/x-www-form-urlencoded` GET body. Swagger UI cannot send GET bodies. "
+        "Use an HTTP client that supports them. The form schema is in `x-legacy-form`."
+    ),
+    responses={
+        200: _AUDIO_RESPONSE_SCHEMA,
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        400: {"model": LegacyErrorResponse, "description": "Missing user_id or query_id."},
+        404: {"model": LegacyErrorResponse, "description": "Query or answer text not found."},
+    },
+)
 def get_query_audio(
     auth: AuthContext = Depends(token_required),
     query_id: Optional[str] = Form(None),
@@ -496,7 +605,18 @@ def get_query_audio(
         return JSONResponse(status_code=500, content={"error": f"Error generating query audio: {str(e)}"})
 
 
-@main_router.get("/history")
+@main_router.get(
+    "/history",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Retrieve recent legacy conversation history for a user",
+    description=(
+        "Returns a JSON object keyed by `user_id` mapping to up to 5 recent history entries. "
+        "The optional legacy GET form field `user_id` defaults to the JWT identity."
+    ),
+    response_model=Dict[str, List[LegacyHistoryEntry]],
+    responses=_LEGACY_SERVER_ERROR_RESPONSES,
+)
 def get_user_history(
     auth: AuthContext = Depends(token_required),
     user_id: Optional[str] = Form(None),
@@ -513,7 +633,15 @@ def get_user_history(
         return JSONResponse(status_code=500, content={"error": f"Error retrieving history: {str(e)}"})
 
 
-@main_router.delete("/history")
+@main_router.delete(
+    "/history",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Clear legacy conversation history for a user",
+    description="The optional form field `user_id` defaults to the JWT identity.",
+    response_model=MessageResponse,
+    responses=_LEGACY_SERVER_ERROR_RESPONSES,
+)
 def clear_user_history(
     auth: AuthContext = Depends(token_required),
     user_id: Optional[str] = Form(None),
@@ -615,7 +743,24 @@ def handle_hypothesis_faq(auth_token, ai_assistant):
     })
 
 
-@main_router.get("/faq")
+@main_router.get(
+    "/faq",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Get welcome message and sample FAQ questions",
+    description=(
+        "Returns seeded FAQ prompts for the given `context`. When `context=hypothesis`, queries "
+        "the external hypothesis projects API and generates sample questions via the LLM (may return `null` if unavailable)."
+    ),
+    response_model=Optional[Union[FaqIntroResponse, HypothesisFaqResponse]],
+    responses={
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        429: {
+            "model": LegacyErrorResponse,
+            "description": "Daily token quota reached for `context=hypothesis`, or IP rate limit reached.",
+        },
+    },
+)
 def get_faq_intro(
     background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
@@ -655,7 +800,17 @@ def get_faq_intro(
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
-@main_router.get("/faq/{question_id}")
+@main_router.get(
+    "/faq/{question_id}",
+    tags=["Legacy"],
+    deprecated=True,
+    summary="Get pre-populated FAQ answer by question ID",
+    response_model=FaqAnswerResponse,
+    responses={
+        **_LEGACY_SERVER_ERROR_RESPONSES,
+        404: {"model": FaqNotFoundResponse, "description": "Question ID not found in FAQ."},
+    },
+)
 def get_faq_answer(
     question_id: str,
     auth: AuthContext = Depends(token_required),
@@ -685,7 +840,16 @@ def get_faq_answer(
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
-@main_router.get("/v1/threads")
+@main_router.get(
+    "/v1/threads",
+    tags=["Threads v1"],
+    summary="List threads for the authenticated user",
+    response_model=ThreadListResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        502: {"model": TextErrorResponse, "description": "Failed to list threads."},
+    },
+)
 def list_threads(
     auth: AuthContext = Depends(token_required),
 ):
@@ -703,7 +867,13 @@ def list_threads(
         return JSONResponse(status_code=502, content={"text": f"Error listing threads: {e}"})
 
 
-@main_router.get("/v1/threads/{thread_id}")
+@main_router.get(
+    "/v1/threads/{thread_id}",
+    tags=["Threads v1"],
+    summary="Get a single thread summary",
+    response_model=ThreadDetail,
+    responses=_V1_THREAD_ERROR_RESPONSES,
+)
 def get_thread(
     thread_id: str,
     auth: AuthContext = Depends(token_required),
@@ -863,7 +1033,13 @@ def _format_v1_message(thread_id: str, m: dict, index: int) -> dict:
     }
 
 
-@main_router.get("/v1/threads/{thread_id}/messages")
+@main_router.get(
+    "/v1/threads/{thread_id}/messages",
+    tags=["Threads v1"],
+    summary="List ordered messages in a thread",
+    response_model=ThreadMessageListResponse,
+    responses=_V1_THREAD_ERROR_RESPONSES,
+)
 def get_thread_messages(
     thread_id: str,
     auth: AuthContext = Depends(token_required),
@@ -886,7 +1062,17 @@ def get_thread_messages(
         return JSONResponse(status_code=502, content={"text": f"Error getting messages: {e}"})
 
 
-@main_router.post("/v1/files")
+@main_router.post(
+    "/v1/files",
+    tags=["Query & Files v1"],
+    status_code=201,
+    summary="Upload raw files for use in /v1/query",
+    response_model=V1FilesUploadResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        400: {"model": V1FilesUploadErrorResponse, "description": "No file in the upload succeeded."},
+    },
+)
 async def post_v1_files(
     files: List[UploadFile] = File(...),
     auth: AuthContext = Depends(token_required),
@@ -916,24 +1102,66 @@ async def post_v1_files(
     return JSONResponse(status_code=201, content=body)
 
 
-@main_router.post("/v1/query")
+@main_router.post(
+    "/v1/query",
+    tags=["Query & Files v1"],
+    status_code=201,
+    summary="Send a Threads v1 message (propose-only)",
+    response_model=V1Message,
+    responses={
+        200: {"model": V1Message, "description": "Idempotent replay for an existing client_message_id."},
+        400: {"model": TextErrorResponse, "description": "Invalid thread_id, parts, context, or file reference."},
+        **_AUTH_RESPONSES,
+        404: {"model": TextErrorResponse, "description": "Thread belongs to a different user."},
+        409: {"model": TextErrorResponse, "description": "A reply is already in progress in this thread."},
+        429: {
+            "model": Union[TextErrorResponse, LegacyErrorResponse],
+            "description": "Daily token quota reached (`text`) or IP rate limit reached (`error`).",
+        },
+        502: {"model": TextErrorResponse, "description": "Model or tool execution failure."},
+    },
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "description": (
+                "Send either `application/json` matching `V1QueryRequest`, or `multipart/form-data` "
+                "with a `body` JSON string plus attached file parts referenced by `name` in the `files` part."
+            ),
+            "content": {
+                "application/json": {"schema": schema_ref(V1QueryRequest)},
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["body"],
+                        "properties": {
+                            "body": {
+                                "type": "string",
+                                "description": "JSON-serialized V1QueryRequest payload.",
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string", "format": "binary"},
+                                "description": "One or more attached files matched by filename.",
+                            },
+                        },
+                    }
+                },
+            },
+        }
+    },
+)
 async def post_v1_query(
     request: Request,
     background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
 ):
-    """Send a message. Unlike /query, this never executes anything -- it
-    only proposes (annotation only, in v1). Matches 'Send a message' in
-    the Threads API v1 proposal.
+    """Send a message and receive an assistant reply. The reply can include
+    proposals for annotations, hypotheses, hypothesis projects, Galaxy runs,
+    or Galaxy ToolShed installations (`galaxy-install`).
 
-    Accepts either application/json (unchanged), or multipart/form-data
-    with a "body" field holding the same JSON plus the actual file(s)
-    attached in the same request -- lets a client attach a brand-new file
-    and send the message in one round trip instead of always needing a
-    separate /v1/files upload first. A files part entry can still name an
-    already-uploaded file by "id" (unchanged) or, only in the multipart
-    case, by "name" to match one of the files attached to this request.
+    Send JSON or a multipart request with the same JSON in the `body` field.
+    Reference existing files by `id` or match a new multipart upload by `name`.
     """
     try:
         content_type = request.headers.get("content-type", "")
@@ -1094,7 +1322,22 @@ async def post_v1_query(
         return JSONResponse(status_code=502, content={"text": f"Error processing request: {e}"})
 
 
-@main_router.put("/v1/threads/{thread_id}/context")
+@main_router.put(
+    "/v1/threads/{thread_id}/context",
+    tags=["Threads v1"],
+    status_code=201,
+    summary="Set or update a thread's species, sources, and context resources",
+    response_model=V1Message,
+    responses={
+        204: {"description": "Context matched the existing thread context; no change recorded."},
+        400: {"model": TextErrorResponse, "description": "Invalid species, sources, or resources payload."},
+        **_V1_THREAD_ERROR_RESPONSES,
+    },
+    openapi_extra=json_request_body(
+        ThreadContextUpdateRequest,
+        description="Species, optional source list, and optional resource references.",
+    ),
+)
 async def put_thread_context(
     thread_id: str,
     request: Request,
@@ -1151,7 +1394,26 @@ async def put_thread_context(
         return JSONResponse(status_code=502, content={"text": f"Error setting context: {e}"})
 
 
-@main_router.post("/v1/threads/{thread_id}/messages")
+@main_router.post(
+    "/v1/threads/{thread_id}/messages",
+    tags=["Threads v1"],
+    status_code=201,
+    summary="Record a run or Galaxy installation status on a thread",
+    response_model=V1Message,
+    responses={
+        200: {"model": TextErrorResponse, "description": "Idempotent replay when client_message_id already exists."},
+        400: {"model": TextErrorResponse, "description": "Exactly one 'run' or 'install' part is required."},
+        **_V1_THREAD_ERROR_RESPONSES,
+    },
+    openapi_extra=json_request_body(
+        RecordThreadRunRequest,
+        description=(
+            "Send exactly one `run` or `install` part to record a system message. "
+            "A run can include an additional `files` part for its outputs. "
+            "An installation records its status and ignores any file parts."
+        ),
+    ),
+)
 async def record_thread_run(
     thread_id: str,
     request: Request,
@@ -1214,7 +1476,17 @@ async def record_thread_run(
         return JSONResponse(status_code=502, content={"text": f"Error recording run: {e}"})
 
 
-@main_router.patch("/v1/threads/{thread_id}")
+@main_router.patch(
+    "/v1/threads/{thread_id}",
+    tags=["Threads v1"],
+    summary="Rename a thread or reset its custom title",
+    response_model=ThreadDetail,
+    responses=_V1_THREAD_ERROR_RESPONSES,
+    openapi_extra=json_request_body(
+        RenameThreadRequest,
+        description="New custom thread title (or null/empty to clear).",
+    ),
+)
 async def rename_thread(
     thread_id: str,
     request: Request,
@@ -1238,7 +1510,16 @@ async def rename_thread(
         return JSONResponse(status_code=502, content={"text": f"Error renaming thread: {e}"})
 
 
-@main_router.delete("/v1/threads/{thread_id}")
+@main_router.delete(
+    "/v1/threads/{thread_id}",
+    tags=["Threads v1"],
+    status_code=204,
+    summary="Delete a thread",
+    responses={
+        204: {"description": "Thread deleted."},
+        **_V1_THREAD_ERROR_RESPONSES,
+    },
+)
 def delete_thread_route(
     thread_id: str,
     auth: AuthContext = Depends(token_required),
@@ -1255,7 +1536,16 @@ def delete_thread_route(
         return JSONResponse(status_code=502, content={"text": f"Error deleting thread: {e}"})
 
 
-@main_router.delete("/v1/threads/{thread_id}/messages/{message_id}")
+@main_router.delete(
+    "/v1/threads/{thread_id}/messages/{message_id}",
+    tags=["Threads v1"],
+    status_code=204,
+    summary="Delete a single message from a thread",
+    responses={
+        204: {"description": "Message deleted."},
+        **_V1_THREAD_ERROR_RESPONSES,
+    },
+)
 def delete_thread_message(
     thread_id: str,
     message_id: str,
@@ -1282,10 +1572,19 @@ def delete_thread_message(
         return JSONResponse(status_code=502, content={"text": f"Error deleting message: {e}"})
 
 
-@main_router.get("/v1/usage")
+@main_router.get(
+    "/v1/usage",
+    tags=["Usage v1"],
+    summary="Get the authenticated user's token usage and daily quota",
+    response_model=UserTokenUsageResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        502: {"model": TextErrorResponse, "description": "Failed to retrieve token usage."},
+    },
+)
 def get_user_usage(
     auth: AuthContext = Depends(token_required),
-    days: int = Query(30, ge=1, le=365),
+    days: int = Query(30, ge=1, le=365, description="Maximum number of recorded UTC days to return, newest first."),
 ):
     """Return today's and recent daily token usage (plus configured daily quota, if any)."""
     try:
@@ -1304,6 +1603,11 @@ def get_user_usage(
         return JSONResponse(status_code=502, content={"text": f"Error getting usage: {e}"})
 
 
-@main_router.get("/")
+@main_router.get(
+    "/",
+    tags=["Health"],
+    summary="Health check",
+    response_model=str,
+)
 def health_check():
     return "This is health check"
