@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Rejuve.Bio AI Assistant API",
-    "description": "Backend HTTP and real-time Socket.IO API for the Rejuve.Bio AI Assistant.\n\n## Authentication\nAll endpoints (except `GET /`) require a valid HS256 JWT in the `Authorization` header:\n`Authorization: Bearer <token>` (raw `<token>` without the `Bearer` prefix is also accepted by legacy clients).\nMissing or invalid tokens return HTTP `403` with `{\"text\": \"Token is missing!\"}` or `{\"text\": \"Token is invalid!\"}`.\n\n## Rate limits and token usage\nSlowAPI limits each client IP to **200 HTTP requests per minute** by default. Exceeding this limit returns HTTP `429` with an `error` field.\n\nAn optional per-user token quota resets at midnight UTC. Check `GET /v1/usage` for the daily limit and remaining tokens.\nBoth fields are null when the quota is disabled. Once the quota is reached, `POST /v1/query` returns HTTP `429` with a `text` field.\n`POST /query` and `GET /faq?context=hypothesis` return HTTP `429` with an `error` field.\nSocket.IO questions emit an `error` event when the quota is reached.\n\n## Real-Time Socket.IO Protocol (`/socket.io/`)\nIn addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted at `/socket.io/` (`app/socket_manager.py`).\n\n### Connection & Authentication\n- **Path:** `/socket.io/`\n- **Header:** `Authorization: Bearer <token>` during the Socket.IO handshake. Invalid or missing tokens reject the connection (`connect` returns `false`).\n- On connect, the client is automatically joined to its personal room `{user_id}` and receives a `response` event: `{\"message\": \"Connected successfully\"}`.\n\n### Client -> Server Events\n| Event | Payload Schema | Behavior |\n| --- | --- | --- |\n| `connect` | Handshake `Authorization` header | Authenticates JWT, saves session, auto-joins `{user_id}`, emits `response`. |\n| `disconnect` | \u2014 | Leaves `{user_id}` room and cleans up session. |\n| `join_room` | `SocketJoinRoomPayload` (`{\"thread_id\": \"...\"}`) | Joins room `{user_id}:{thread_id}` (or `{user_id}` if omitted) and emits `response`. |\n| `question` | `SocketQuestionPayload` (`{\"question\": \"...\", \"thread_id\": \"...\"}`) | Acquires per-thread Redis lock, invokes the orchestrator, and emits progress `update` events followed by `response` (`status: \"completed\"`) to the room. |\n\n### Server -> Client Events\n| Event | Payload Schema | When Emitted |\n| --- | --- | --- |\n| `response` | `SocketResponseEvent` | On `connect`, `join_room`, busy rejection (`status: \"busy\"`), or final `question` completion (`status: \"completed\"`). |\n| `update` | `SocketUpdateEvent` | Intermediate progress/status updates streamed while processing a `question`. |\n| `error` | `SocketErrorEvent` | Missing or empty `question`, exhausted daily token quota, or processing exceptions. |",
+    "description": "Backend HTTP and real-time Socket.IO API for the Rejuve.Bio AI Assistant.\n\n## Authentication\nAll endpoints (except `GET /`) require a valid HS256 JWT in the `Authorization` header:\n`Authorization: Bearer <token>` (raw `<token>` without the `Bearer` prefix is also accepted by legacy clients).\nMissing or invalid tokens return HTTP `403` with `{\"text\": \"Token is missing!\"}` or `{\"text\": \"Token is invalid!\"}`.\n\n## Rate limits and token usage\nSlowAPI limits each client IP to **200 HTTP requests per minute** by default. Exceeding this limit returns HTTP `429` with an `error` field.\n\nAn optional per-user token quota resets at midnight UTC. Check `GET /v1/usage` for the daily limit and remaining tokens.\nBoth fields are null when the quota is disabled. Once the quota is reached, `POST /v1/query` returns HTTP `429` with a `text` field.\n`POST /query` and `GET /faq?context=hypothesis` return HTTP `429` with an `error` field.\nSocket.IO questions emit an `error` event when the quota is reached.\n\n## Real-Time Socket.IO Protocol (`/socket.io/`)\nIn addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted at `/socket.io/` (`app/socket_manager.py`).\n\n### Connection & Authentication\n- **Path:** `/socket.io/`\n- **Header:** `Authorization: Bearer <token>` during the Socket.IO handshake. Invalid or missing tokens reject the connection (`connect` returns `false`).\n- On connect, the client is automatically joined to its personal room `{user_id}` and receives a `response` event: `{\"message\": \"Connected successfully\"}`.\n\n### Client -> Server Events\n| Event | Payload Schema | Behavior |\n| --- | --- | --- |\n| `connect` | Handshake `Authorization` header | Authenticates JWT, saves session, auto-joins `{user_id}`, emits `response`. |\n| `disconnect` | \u2014 | Leaves `{user_id}` room and cleans up session. |\n| `join_room` | `SocketJoinRoomPayload` (`{\"thread_id\": \"...\"}`) | Joins room `{user_id}:{thread_id}` (or `{user_id}` if omitted) and emits `response`. |\n| `question` | `SocketQuestionPayload` (`{\"question\": \"...\", \"thread_id\": \"...\"}`) | Send both fields. The server joins the thread room, checks the quota and thread lock, then streams updates and a final response. |\n\n### Server -> Client Events\n| Event | Payload Schema | When Emitted |\n| --- | --- | --- |\n| `response` | `SocketResponseEvent` | Acknowledges `connect` and `join_room`. Question replies have `status: \"completed\"`. If the thread is busy, the nested `response.status` is `\"busy\"`. |\n| `update` | `SocketUpdateEvent` | Intermediate progress/status updates streamed while processing a `question`. |\n| `error` | `SocketErrorEvent` | Missing question or thread ID, exhausted daily token quota, or processing exceptions. |",
     "version": "1.0.0"
   },
   "paths": {
@@ -12,7 +12,7 @@
           "Legacy"
         ],
         "summary": "Unified legacy query and PDF upload endpoint",
-        "description": "Unified question answering endpoint for the Rejuve platform.\n\n- Accepts form data.\n- Required fields:\n    - user_id: The user's identifier (string).\n    - question: The user's question or prompt (string).\n    - context: JSON string with keys:\n        - id: For content queries, a list of content IDs; for other resources, a single ID.\n        - resource: The type of resource (e.g., 'content', 'annotation', 'hypothesis').\n    - graph, json_query: Optional, for advanced queries.\n    - resume: Optional. The exact `value` of a button clicked in response to a\n      `needs_confirmation` reply's `confirmation.options` (e.g. \"confirm\",\n      \"reject\", or a specific candidate name) \u2014 a deterministic, validated\n      answer to a pending confirmation. Mutually distinct from `question`:\n      free text always goes through `question` and is interpreted as before;\n      `resume` is only ever one of the exact offered option values.\n    - thread_id: REQUIRED. Which conversation this message belongs to \u2014 the\n      client picks it (e.g. a new UUID generated at \"New Chat\") and sends the\n      same value with every message in that conversation. Requests without it\n      are rejected with 400; there is deliberately no implicit fallback, so a\n      client can't silently end up with every conversation sharing one thread.\n      Scopes both the checkpointer (pause/resume state) and the durable\n      conversation thread (messages + tool-call references).\n- For content queries (resource == 'content'), content_ids are extracted from context['id'].\n- If content_ids are provided, answers are retrieved only from those content items. If omitted, any content_ids this thread has already\n  uploaded or referenced are recalled automatically; only a thread with no such history falls back to the general collection.\n- Handles both user-uploaded content question answering and general knowledge queries.",
+        "description": "The JWT identifies the user. Send a form with `thread_id` and a\n`question` (alias `query`), `resume`, or `json_query`. For a pending\nconfirmation, send the selected `confirmation.options` value in `resume`.\nUpload-only requests can omit `thread_id` and return the uploaded content IDs.\n\nThe optional `context` field is a JSON string. Use `context.content_id`\nfor a document ID, a comma-separated string, or a list of IDs. When omitted,\nthe assistant can reuse documents already associated with the thread.\nUse `context.id` for a graph or resource ID, `context.resource` for its kind,\nand `context.url` for a URL or list of URLs.",
         "operationId": "process_query_query_post",
         "deprecated": true,
         "requestBody": {
@@ -21,8 +21,134 @@
               "schema": {
                 "$ref": "#/components/schemas/Body_process_query_query_post"
               }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "thread_id"
+                ],
+                "properties": {
+                  "question": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Question",
+                    "description": "User question or free-text reply."
+                  },
+                  "query": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Query",
+                    "description": "Alias used when question is empty."
+                  },
+                  "context": {
+                    "type": "string",
+                    "title": "Context",
+                    "description": "JSON string with optional content_id, id, resource and url fields.",
+                    "default": "{}"
+                  },
+                  "json_query": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Json Query",
+                    "description": "Legacy JSON query string."
+                  },
+                  "resume": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Resume",
+                    "description": "Exact value from a pending confirmation option."
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "client_message_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Client Message Id"
+                  }
+                },
+                "anyOf": [
+                  {
+                    "required": [
+                      "question"
+                    ],
+                    "properties": {
+                      "question": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "query"
+                    ],
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "json_query"
+                    ],
+                    "properties": {
+                      "json_query": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "resume"
+                    ],
+                    "properties": {
+                      "resume": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                ]
+              }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -119,7 +245,7 @@
           "Legacy"
         ],
         "summary": "List uploaded PDF and web documents for a user",
-        "description": "Returns counts and metadata for the authenticated user's uploaded PDF and web documents. Note: the handler declares an optional legacy `user_id` form parameter, defaulting to the JWT `user_id`.",
+        "description": "Returns counts and metadata for the authenticated user's uploaded PDF and web documents. The optional legacy GET form field `user_id` defaults to the JWT identity.",
         "operationId": "user_status_user_status_documents__get",
         "deprecated": true,
         "responses": {
@@ -174,6 +300,15 @@
             }
           }
         },
+        "x-legacy-form": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_user_status_user_status_documents__get"
+              }
+            }
+          }
+        },
         "security": [
           {
             "BearerAuth": []
@@ -187,8 +322,18 @@
           "Legacy"
         ],
         "summary": "Delete all stored documents, history, and Qdrant collection for a user",
+        "description": "The optional form field `user_id` defaults to the JWT identity.",
         "operationId": "clear_user_data_clear_user_data_delete",
         "deprecated": true,
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_clear_user_data_clear_user_data_delete"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -254,8 +399,19 @@
           "Legacy"
         ],
         "summary": "Delete a single uploaded PDF or web content item",
+        "description": "Send the required `content_id` and optional `content_type` (default `pdf`) as URL-encoded form fields.",
         "operationId": "delete_content_delete_content_delete",
         "deprecated": true,
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_delete_content_delete_content_delete"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -331,16 +487,13 @@
           "Legacy"
         ],
         "summary": "Generate or serve cached TTS audio for a content summary",
-        "description": "Returns `audio/mpeg` bytes for a document's stored summary (cached in Redis for 10 minutes). Note: the handler currently reads `content_id` as a legacy `Form(None)` parameter.",
+        "description": "Returns MPEG audio for a stored summary. Send `content_id` in an `application/x-www-form-urlencoded` GET body. Swagger UI cannot send GET bodies. Use an HTTP client that supports them. The form schema is in `x-legacy-form`.",
         "operationId": "get_summary_audio_audio_summary_get",
         "deprecated": true,
         "responses": {
           "200": {
             "description": "Generated MPEG audio stream.",
             "content": {
-              "application/json": {
-                "schema": {}
-              },
               "audio/mpeg": {
                 "schema": {
                   "type": "string",
@@ -400,6 +553,16 @@
             }
           }
         },
+        "x-legacy-form": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_get_summary_audio_audio_summary_get"
+              }
+            }
+          },
+          "required": true
+        },
         "security": [
           {
             "BearerAuth": []
@@ -413,16 +576,13 @@
           "Legacy"
         ],
         "summary": "Generate or serve cached TTS audio for a historical query answer",
-        "description": "Returns `audio/mpeg` bytes for a saved conversation answer (cached in Redis for 10 minutes). Note: the handler currently reads `query_id` as a legacy `Form(None)` parameter.",
+        "description": "Returns MPEG audio for a saved answer. Send `query_id` in an `application/x-www-form-urlencoded` GET body. Swagger UI cannot send GET bodies. Use an HTTP client that supports them. The form schema is in `x-legacy-form`.",
         "operationId": "get_query_audio_audio_query_get",
         "deprecated": true,
         "responses": {
           "200": {
             "description": "Generated MPEG audio stream.",
             "content": {
-              "application/json": {
-                "schema": {}
-              },
               "audio/mpeg": {
                 "schema": {
                   "type": "string",
@@ -482,6 +642,16 @@
             }
           }
         },
+        "x-legacy-form": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_get_query_audio_audio_query_get"
+              }
+            }
+          },
+          "required": true
+        },
         "security": [
           {
             "BearerAuth": []
@@ -495,7 +665,7 @@
           "Legacy"
         ],
         "summary": "Retrieve recent legacy conversation history for a user",
-        "description": "Returns a JSON object keyed by `user_id` mapping to up to 5 recent history entries. Note: the handler declares an optional legacy `user_id` `Form(None)` parameter.",
+        "description": "Returns a JSON object keyed by `user_id` mapping to up to 5 recent history entries. The optional legacy GET form field `user_id` defaults to the JWT identity.",
         "operationId": "get_user_history_history_get",
         "deprecated": true,
         "responses": {
@@ -547,6 +717,15 @@
             }
           }
         },
+        "x-legacy-form": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_get_user_history_history_get"
+              }
+            }
+          }
+        },
         "security": [
           {
             "BearerAuth": []
@@ -558,8 +737,18 @@
           "Legacy"
         ],
         "summary": "Clear legacy conversation history for a user",
+        "description": "The optional form field `user_id` defaults to the JWT identity.",
         "operationId": "clear_user_history_history_delete",
         "deprecated": true,
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_clear_user_history_history_delete"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1155,7 +1344,7 @@
         "tags": [
           "Threads v1"
         ],
-        "summary": "Record an executed run message and its output files on a thread",
+        "summary": "Record a run or Galaxy installation status on a thread",
         "operationId": "record_thread_run_v1_threads__thread_id__messages_post",
         "parameters": [
           {
@@ -1190,7 +1379,7 @@
             }
           },
           "400": {
-            "description": "Missing or multiple 'run' parts.",
+            "description": "Exactly one 'run' or 'install' part is required.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1242,7 +1431,7 @@
         },
         "requestBody": {
           "required": true,
-          "description": "Run status message containing one 'run' part and optional 'files' output part.",
+          "description": "Send exactly one `run` or `install` part to record a system message. A run can include an additional `files` part for its outputs. An installation records its status and ignores any file parts.",
           "content": {
             "application/json": {
               "schema": {
@@ -1331,7 +1520,7 @@
           "Query & Files v1"
         ],
         "summary": "Send a Threads v1 message (propose-only)",
-        "description": "Send a message. Unlike /query, this never executes anything -- it\nonly proposes (annotation only, in v1). Matches 'Send a message' in\nthe Threads API v1 proposal.\n\nAccepts either application/json (unchanged), or multipart/form-data\nwith a \"body\" field holding the same JSON plus the actual file(s)\nattached in the same request -- lets a client attach a brand-new file\nand send the message in one round trip instead of always needing a\nseparate /v1/files upload first. A files part entry can still name an\nalready-uploaded file by \"id\" (unchanged) or, only in the multipart\ncase, by \"name\" to match one of the files attached to this request.",
+        "description": "Send a message and receive an assistant reply. The reply can include\nproposals for annotations, hypotheses, hypothesis projects, Galaxy runs,\nor Galaxy ToolShed installations (`galaxy-install`).\n\nSend JSON or a multipart request with the same JSON in the `body` field.\nReference existing files by `id` or match a new multipart upload by `name`.",
         "operationId": "post_v1_query_v1_query_post",
         "responses": {
           "201": {
@@ -1778,6 +1967,101 @@
         ],
         "title": "AboutPart"
       },
+      "Body_clear_user_data_clear_user_data_delete": {
+        "properties": {
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          }
+        },
+        "type": "object",
+        "title": "Body_clear_user_data_clear_user_data_delete"
+      },
+      "Body_clear_user_history_history_delete": {
+        "properties": {
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          }
+        },
+        "type": "object",
+        "title": "Body_clear_user_history_history_delete"
+      },
+      "Body_delete_content_delete_content_delete": {
+        "properties": {
+          "content_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content_type": {
+            "type": "string",
+            "title": "Content Type",
+            "default": "pdf"
+          }
+        },
+        "type": "object",
+        "title": "Body_delete_content_delete_content_delete",
+        "required": [
+          "content_id"
+        ]
+      },
+      "Body_get_query_audio_audio_query_get": {
+        "properties": {
+          "query_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "type": "object",
+        "title": "Body_get_query_audio_audio_query_get",
+        "required": [
+          "query_id"
+        ]
+      },
+      "Body_get_summary_audio_audio_summary_get": {
+        "properties": {
+          "content_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "type": "object",
+        "title": "Body_get_summary_audio_audio_summary_get",
+        "required": [
+          "content_id"
+        ]
+      },
+      "Body_get_user_history_history_get": {
+        "properties": {
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          }
+        },
+        "type": "object",
+        "title": "Body_get_user_history_history_get"
+      },
       "Body_post_v1_files_v1_files_post": {
         "properties": {
           "files": {
@@ -1806,7 +2090,8 @@
                 "type": "null"
               }
             ],
-            "title": "Question"
+            "title": "Question",
+            "description": "User question or free-text reply."
           },
           "query": {
             "anyOf": [
@@ -1817,11 +2102,13 @@
                 "type": "null"
               }
             ],
-            "title": "Query"
+            "title": "Query",
+            "description": "Alias used when question is empty."
           },
           "context": {
             "type": "string",
             "title": "Context",
+            "description": "JSON string with optional content_id, id, resource and url fields.",
             "default": "{}"
           },
           "json_query": {
@@ -1833,7 +2120,8 @@
                 "type": "null"
               }
             ],
-            "title": "Json Query"
+            "title": "Json Query",
+            "description": "Legacy JSON query string."
           },
           "resume": {
             "anyOf": [
@@ -1844,7 +2132,8 @@
                 "type": "null"
               }
             ],
-            "title": "Resume"
+            "title": "Resume",
+            "description": "Exact value from a pending confirmation option."
           },
           "thread_id": {
             "anyOf": [
@@ -1855,7 +2144,8 @@
                 "type": "null"
               }
             ],
-            "title": "Thread Id"
+            "title": "Thread Id",
+            "description": "Required for conversation turns. Reuse the ID on follow-ups."
           },
           "client_message_id": {
             "anyOf": [
@@ -1885,7 +2175,131 @@
           }
         },
         "type": "object",
-        "title": "Body_process_query_query_post"
+        "title": "Body_process_query_query_post",
+        "anyOf": [
+          {
+            "required": [
+              "thread_id"
+            ],
+            "properties": {
+              "thread_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "question"
+                ],
+                "properties": {
+                  "question": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "query"
+                ],
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "json_query"
+                ],
+                "properties": {
+                  "json_query": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "resume"
+                ],
+                "properties": {
+                  "resume": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "required": [
+              "uploaded_files"
+            ],
+            "properties": {
+              "uploaded_files": {
+                "type": "array",
+                "minItems": 1
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "question"
+                  ],
+                  "properties": {
+                    "question": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "query"
+                  ],
+                  "properties": {
+                    "query": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "json_query"
+                  ],
+                  "properties": {
+                    "json_query": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "Body_user_status_user_status_documents__get": {
+        "properties": {
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          }
+        },
+        "type": "object",
+        "title": "Body_user_status_user_status_documents__get"
       },
       "ConfirmationOption": {
         "properties": {
@@ -2263,6 +2677,74 @@
         ],
         "title": "HypothesisProjectSummary"
       },
+      "InstallPart": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "install",
+            "title": "Type"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id",
+            "description": "Galaxy installation identifier."
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "Installation state, e.g. 'installing', 'installed', or 'failed'."
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tools",
+            "description": "Installed tools with their IDs and names."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Reason the installation failed."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "title": "InstallPart",
+        "description": "Galaxy ToolShed installation status recorded in the thread."
+      },
       "LegacyBusyResponse": {
         "properties": {
           "text": {
@@ -2282,13 +2764,13 @@
           "status": {
             "type": "string",
             "const": "busy",
-            "title": "Status",
-            "default": "busy"
+            "title": "Status"
           }
         },
         "type": "object",
         "required": [
-          "text"
+          "text",
+          "status"
         ],
         "title": "LegacyBusyResponse"
       },
@@ -2385,11 +2867,24 @@
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy')."
+            "description": "Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy', or 'galaxy-install').",
+            "examples": [
+              "galaxy-install"
+            ]
           },
           "data": {
             "title": "Data",
-            "description": "Proposal data payload."
+            "description": "Proposal payload. For 'galaxy-install', the ToolShed repository is identified by owner and name, with description and tool_ids from the search result.",
+            "examples": [
+              {
+                "description": "Demo tool",
+                "name": "demo_tool",
+                "owner": "example",
+                "tool_ids": [
+                  "demo"
+                ]
+              }
+            ]
           }
         },
         "additionalProperties": true,
@@ -2591,6 +3086,28 @@
       },
       "ProposalPart": {
         "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy', or 'galaxy-install').",
+            "examples": [
+              "galaxy-install"
+            ]
+          },
+          "data": {
+            "title": "Data",
+            "description": "Proposal payload. For 'galaxy-install', the ToolShed repository is identified by owner and name, with description and tool_ids from the search result.",
+            "examples": [
+              {
+                "description": "Demo tool",
+                "name": "demo_tool",
+                "owner": "example",
+                "tool_ids": [
+                  "demo"
+                ]
+              }
+            ]
+          },
           "type": {
             "type": "string",
             "const": "proposal",
@@ -2602,19 +3119,10 @@
             "title": "Id",
             "description": "Deterministic proposal identifier within the thread."
           },
-          "kind": {
-            "type": "string",
-            "title": "Kind",
-            "description": "Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy')."
-          },
           "title": {
             "type": "string",
             "title": "Title",
             "description": "Human-readable proposal title."
-          },
-          "data": {
-            "title": "Data",
-            "description": "Structured proposal payload."
           },
           "replaces": {
             "anyOf": [
@@ -2631,10 +3139,10 @@
         },
         "type": "object",
         "required": [
-          "id",
           "kind",
-          "title",
-          "data"
+          "data",
+          "id",
+          "title"
         ],
         "title": "ProposalPart"
       },
@@ -2763,8 +3271,7 @@
           "type": {
             "type": "string",
             "const": "run",
-            "title": "Type",
-            "default": "run"
+            "title": "Type"
           },
           "kind": {
             "anyOf": [
@@ -2793,6 +3300,9 @@
         },
         "additionalProperties": true,
         "type": "object",
+        "required": [
+          "type"
+        ],
         "title": "RunPart"
       },
       "TextErrorResponse": {
@@ -3392,6 +3902,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/RunPart"
+                },
+                {
+                  "$ref": "#/components/schemas/InstallPart"
                 }
               ]
             },
@@ -3453,7 +3966,6 @@
         "properties": {
           "type": {
             "const": "files",
-            "default": "files",
             "title": "Type",
             "type": "string"
           },
@@ -3467,6 +3979,9 @@
             "type": "array"
           }
         },
+        "required": [
+          "type"
+        ],
         "title": "RecordRunFilesPart",
         "type": "object"
       },
@@ -3487,17 +4002,65 @@
             "title": "Client Message Id"
           },
           "parts": {
-            "description": "Must contain exactly one 'run' part, plus an optional 'files' part.",
+            "contains": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "run",
+                    "install"
+                  ]
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "description": "Exactly one 'run' or 'install' part. Only runs use an optional 'files' part.",
+            "examples": [
+              [
+                {
+                  "id": "run-1",
+                  "kind": "galaxy",
+                  "type": "run"
+                }
+              ],
+              [
+                {
+                  "id": "install-1",
+                  "status": "installed",
+                  "tools": [
+                    {
+                      "id": "demo",
+                      "name": "Demo"
+                    }
+                  ],
+                  "type": "install"
+                }
+              ],
+              [
+                {
+                  "error": "Repository unavailable",
+                  "id": "install-2",
+                  "status": "failed",
+                  "type": "install"
+                }
+              ]
+            ],
             "items": {
               "anyOf": [
                 {
                   "$ref": "#/components/schemas/RunPart"
                 },
                 {
+                  "$ref": "#/components/schemas/InstallPart"
+                },
+                {
                   "$ref": "#/components/schemas/RecordRunFilesPart"
                 }
               ]
             },
+            "maxContains": 1,
+            "minContains": 1,
             "title": "Parts",
             "type": "array"
           }
@@ -3526,6 +4089,20 @@
           }
         },
         "title": "RenameThreadRequest",
+        "type": "object"
+      },
+      "SocketConnected": {
+        "properties": {
+          "message": {
+            "const": "Connected successfully",
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "SocketConnected",
         "type": "object"
       },
       "SocketErrorEvent": {
@@ -3567,72 +4144,79 @@
         "description": "Client -> Server `question` event payload.",
         "properties": {
           "question": {
-            "description": "User question text (required, non-empty).",
+            "description": "User question text.",
+            "minLength": 1,
             "title": "Question",
             "type": "string"
           },
           "thread_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Optional conversation thread ID used for room scoping and locking.",
-            "title": "Thread Id"
+            "description": "Conversation ID required by the assistant agent.",
+            "minLength": 1,
+            "title": "Thread Id",
+            "type": "string"
           }
         },
         "required": [
-          "question"
+          "question",
+          "thread_id"
         ],
         "title": "SocketQuestionPayload",
         "type": "object"
       },
-      "SocketResponseEvent": {
-        "description": "Server -> Client `response` event emitted on connect, join_room, or final answer.",
+      "SocketQuestionResult": {
         "properties": {
           "status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "'completed' for question responses.",
-            "title": "Status"
+            "const": "completed",
+            "title": "Status",
+            "type": "string"
           },
           "response": {
             "anyOf": [
-              {},
               {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Final agent response or join confirmation string.",
-            "title": "Response"
-          },
-          "message": {
-            "anyOf": [
-              {
-                "type": "string"
+                "$ref": "#/components/schemas/LegacyBusyResponse"
               },
               {
-                "type": "null"
+                "$ref": "#/components/schemas/LegacyQueryResponse"
               }
             ],
-            "default": null,
-            "description": "Connection acknowledgment message.",
-            "title": "Message"
+            "description": "The answer or a busy notice with nested response.status set to 'busy'.",
+            "title": "Response"
           }
         },
-        "title": "SocketResponseEvent",
+        "required": [
+          "status",
+          "response"
+        ],
+        "title": "SocketQuestionResult",
+        "type": "object"
+      },
+      "SocketResponseEvent": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SocketConnected"
+          },
+          {
+            "$ref": "#/components/schemas/SocketRoomJoined"
+          },
+          {
+            "$ref": "#/components/schemas/SocketQuestionResult"
+          }
+        ],
+        "description": "Server response to connect, join_room, or question, including busy threads.",
+        "title": "SocketResponseEvent"
+      },
+      "SocketRoomJoined": {
+        "properties": {
+          "response": {
+            "description": "Room join confirmation.",
+            "title": "Response",
+            "type": "string"
+          }
+        },
+        "required": [
+          "response"
+        ],
+        "title": "SocketRoomJoined",
         "type": "object"
       },
       "SocketUpdateEvent": {
@@ -3921,7 +4505,7 @@
   "tags": [
     {
       "name": "Threads v1",
-      "description": "Thread lifecycle, message history, context configuration, and run-recording endpoints."
+      "description": "Thread lifecycle, message history, context, and status updates for runs and Galaxy installations."
     },
     {
       "name": "Query & Files v1",

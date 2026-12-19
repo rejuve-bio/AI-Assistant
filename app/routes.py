@@ -217,43 +217,25 @@ def process_query(
     background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
-    question: Optional[str] = Form(None),
-    query: Optional[str] = Form(None),
-    context: str = Form("{}"),
-    json_query: Optional[str] = Form(None),
-    resume: Optional[str] = Form(None),
-    thread_id: Optional[str] = Form(None),
+    question: Optional[str] = Form(None, description="User question or free-text reply."),
+    query: Optional[str] = Form(None, description="Alias used when question is empty."),
+    context: str = Form("{}", description="JSON string with optional content_id, id, resource and url fields."),
+    json_query: Optional[str] = Form(None, description="Legacy JSON query string."),
+    resume: Optional[str] = Form(None, description="Exact value from a pending confirmation option."),
+    thread_id: Optional[str] = Form(None, description="Required for conversation turns. Reuse the ID on follow-ups."),
     client_message_id: Optional[str] = Form(None),
     uploaded_files: Optional[List[UploadFile]] = File(None),
 ):
-    """
-    Unified question answering endpoint for the Rejuve platform.
+    """The JWT identifies the user. Send a form with `thread_id` and a
+    `question` (alias `query`), `resume`, or `json_query`. For a pending
+    confirmation, send the selected `confirmation.options` value in `resume`.
+    Upload-only requests can omit `thread_id` and return the uploaded content IDs.
 
-    - Accepts form data.
-    - Required fields:
-        - user_id: The user's identifier (string).
-        - question: The user's question or prompt (string).
-        - context: JSON string with keys:
-            - id: For content queries, a list of content IDs; for other resources, a single ID.
-            - resource: The type of resource (e.g., 'content', 'annotation', 'hypothesis').
-        - graph, json_query: Optional, for advanced queries.
-        - resume: Optional. The exact `value` of a button clicked in response to a
-          `needs_confirmation` reply's `confirmation.options` (e.g. "confirm",
-          "reject", or a specific candidate name) — a deterministic, validated
-          answer to a pending confirmation. Mutually distinct from `question`:
-          free text always goes through `question` and is interpreted as before;
-          `resume` is only ever one of the exact offered option values.
-        - thread_id: REQUIRED. Which conversation this message belongs to — the
-          client picks it (e.g. a new UUID generated at "New Chat") and sends the
-          same value with every message in that conversation. Requests without it
-          are rejected with 400; there is deliberately no implicit fallback, so a
-          client can't silently end up with every conversation sharing one thread.
-          Scopes both the checkpointer (pause/resume state) and the durable
-          conversation thread (messages + tool-call references).
-    - For content queries (resource == 'content'), content_ids are extracted from context['id'].
-    - If content_ids are provided, answers are retrieved only from those content items. If omitted, any content_ids this thread has already
-      uploaded or referenced are recalled automatically; only a thread with no such history falls back to the general collection.
-    - Handles both user-uploaded content question answering and general knowledge queries.
+    The optional `context` field is a JSON string. Use `context.content_id`
+    for a document ID, a comma-separated string, or a list of IDs. When omitted,
+    the assistant can reuse documents already associated with the thread.
+    Use `context.id` for a graph or resource ID, `context.resource` for its kind,
+    and `context.url` for a URL or list of URLs.
     """
     try:
         user_id = auth.user_id
@@ -298,7 +280,7 @@ def process_query(
     summary="List uploaded PDF and web documents for a user",
     description=(
         "Returns counts and metadata for the authenticated user's uploaded PDF and web documents. "
-        "Note: the handler declares an optional legacy `user_id` form parameter, defaulting to the JWT `user_id`."
+        "The optional legacy GET form field `user_id` defaults to the JWT identity."
     ),
     response_model=UserStatusDocumentsResponse,
     responses={
@@ -380,6 +362,7 @@ def user_status(
     tags=["Legacy"],
     deprecated=True,
     summary="Delete all stored documents, history, and Qdrant collection for a user",
+    description="The optional form field `user_id` defaults to the JWT identity.",
     response_model=MessageResponse,
     responses={
         **_LEGACY_SERVER_ERROR_RESPONSES,
@@ -437,6 +420,7 @@ def clear_user_data(
     tags=["Legacy"],
     deprecated=True,
     summary="Delete a single uploaded PDF or web content item",
+    description="Send the required `content_id` and optional `content_type` (default `pdf`) as URL-encoded form fields.",
     response_model=MessageResponse,
     responses={
         **_LEGACY_SERVER_ERROR_RESPONSES,
@@ -490,9 +474,11 @@ def delete_content(
     tags=["Legacy"],
     deprecated=True,
     summary="Generate or serve cached TTS audio for a content summary",
+    response_class=Response,
     description=(
-        "Returns `audio/mpeg` bytes for a document's stored summary (cached in Redis for 10 minutes). "
-        "Note: the handler currently reads `content_id` as a legacy `Form(None)` parameter."
+        "Returns MPEG audio for a stored summary. Send `content_id` in an "
+        "`application/x-www-form-urlencoded` GET body. Swagger UI cannot send GET bodies. "
+        "Use an HTTP client that supports them. The form schema is in `x-legacy-form`."
     ),
     responses={
         200: _AUDIO_RESPONSE_SCHEMA,
@@ -556,9 +542,11 @@ def get_summary_audio(
     tags=["Legacy"],
     deprecated=True,
     summary="Generate or serve cached TTS audio for a historical query answer",
+    response_class=Response,
     description=(
-        "Returns `audio/mpeg` bytes for a saved conversation answer (cached in Redis for 10 minutes). "
-        "Note: the handler currently reads `query_id` as a legacy `Form(None)` parameter."
+        "Returns MPEG audio for a saved answer. Send `query_id` in an "
+        "`application/x-www-form-urlencoded` GET body. Swagger UI cannot send GET bodies. "
+        "Use an HTTP client that supports them. The form schema is in `x-legacy-form`."
     ),
     responses={
         200: _AUDIO_RESPONSE_SCHEMA,
@@ -624,7 +612,7 @@ def get_query_audio(
     summary="Retrieve recent legacy conversation history for a user",
     description=(
         "Returns a JSON object keyed by `user_id` mapping to up to 5 recent history entries. "
-        "Note: the handler declares an optional legacy `user_id` `Form(None)` parameter."
+        "The optional legacy GET form field `user_id` defaults to the JWT identity."
     ),
     response_model=Dict[str, List[LegacyHistoryEntry]],
     responses=_LEGACY_SERVER_ERROR_RESPONSES,
@@ -650,6 +638,7 @@ def get_user_history(
     tags=["Legacy"],
     deprecated=True,
     summary="Clear legacy conversation history for a user",
+    description="The optional form field `user_id` defaults to the JWT identity.",
     response_model=MessageResponse,
     responses=_LEGACY_SERVER_ERROR_RESPONSES,
 )
@@ -1167,17 +1156,12 @@ async def post_v1_query(
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
 ):
-    """Send a message. Unlike /query, this never executes anything -- it
-    only proposes (annotation only, in v1). Matches 'Send a message' in
-    the Threads API v1 proposal.
+    """Send a message and receive an assistant reply. The reply can include
+    proposals for annotations, hypotheses, hypothesis projects, Galaxy runs,
+    or Galaxy ToolShed installations (`galaxy-install`).
 
-    Accepts either application/json (unchanged), or multipart/form-data
-    with a "body" field holding the same JSON plus the actual file(s)
-    attached in the same request -- lets a client attach a brand-new file
-    and send the message in one round trip instead of always needing a
-    separate /v1/files upload first. A files part entry can still name an
-    already-uploaded file by "id" (unchanged) or, only in the multipart
-    case, by "name" to match one of the files attached to this request.
+    Send JSON or a multipart request with the same JSON in the `body` field.
+    Reference existing files by `id` or match a new multipart upload by `name`.
     """
     try:
         content_type = request.headers.get("content-type", "")
@@ -1414,16 +1398,20 @@ async def put_thread_context(
     "/v1/threads/{thread_id}/messages",
     tags=["Threads v1"],
     status_code=201,
-    summary="Record an executed run message and its output files on a thread",
+    summary="Record a run or Galaxy installation status on a thread",
     response_model=V1Message,
     responses={
         200: {"model": TextErrorResponse, "description": "Idempotent replay when client_message_id already exists."},
-        400: {"model": TextErrorResponse, "description": "Missing or multiple 'run' parts."},
+        400: {"model": TextErrorResponse, "description": "Exactly one 'run' or 'install' part is required."},
         **_V1_THREAD_ERROR_RESPONSES,
     },
     openapi_extra=json_request_body(
         RecordThreadRunRequest,
-        description="Run status message containing one 'run' part and optional 'files' output part.",
+        description=(
+            "Send exactly one `run` or `install` part to record a system message. "
+            "A run can include an additional `files` part for its outputs. "
+            "An installation records its status and ignores any file parts."
+        ),
     ),
 )
 async def record_thread_run(

@@ -52,20 +52,20 @@ In addition to HTTP routes, the server exposes a Socket.IO ASGI endpoint mounted
 | `connect` | Handshake `Authorization` header | Authenticates JWT, saves session, auto-joins `{user_id}`, emits `response`. |
 | `disconnect` | — | Leaves `{user_id}` room and cleans up session. |
 | `join_room` | `SocketJoinRoomPayload` (`{"thread_id": "..."}`) | Joins room `{user_id}:{thread_id}` (or `{user_id}` if omitted) and emits `response`. |
-| `question` | `SocketQuestionPayload` (`{"question": "...", "thread_id": "..."}`) | Acquires per-thread Redis lock, invokes the orchestrator, and emits progress `update` events followed by `response` (`status: "completed"`) to the room. |
+| `question` | `SocketQuestionPayload` (`{"question": "...", "thread_id": "..."}`) | Send both fields. The server joins the thread room, checks the quota and thread lock, then streams updates and a final response. |
 
 ### Server -> Client Events
 | Event | Payload Schema | When Emitted |
 | --- | --- | --- |
-| `response` | `SocketResponseEvent` | On `connect`, `join_room`, busy rejection (`status: "busy"`), or final `question` completion (`status: "completed"`). |
+| `response` | `SocketResponseEvent` | Acknowledges `connect` and `join_room`. Question replies have `status: "completed"`. If the thread is busy, the nested `response.status` is `"busy"`. |
 | `update` | `SocketUpdateEvent` | Intermediate progress/status updates streamed while processing a `question`. |
-| `error` | `SocketErrorEvent` | Missing or empty `question`, exhausted daily token quota, or processing exceptions. |
+| `error` | `SocketErrorEvent` | Missing question or thread ID, exhausted daily token quota, or processing exceptions. |
 """.strip()
 
 TAGS_METADATA = [
     {
         "name": "Threads v1",
-        "description": "Thread lifecycle, message history, context configuration, and run-recording endpoints.",
+        "description": "Thread lifecycle, message history, context, and status updates for runs and Galaxy installations.",
     },
     {
         "name": "Query & Files v1",
@@ -98,6 +98,11 @@ _EXTRA_SCHEMAS: list[Type[BaseModel]] = [
 ]
 
 _PUBLIC_OPERATIONS = {("/", "get")}
+_REQUIRED_FORM_IDS = {
+    ("delete", "/delete_content"): "content_id",
+    ("get", "/audio/summary"): "content_id",
+    ("get", "/audio/query"): "query_id",
+}
 
 
 def schema_ref(model: Type[BaseModel]) -> Dict[str, str]:
@@ -136,6 +141,52 @@ def _strip_authorization_header_param(operation: Dict[str, Any]) -> None:
         operation["parameters"] = filtered
     else:
         operation.pop("parameters", None)
+
+
+def _document_query_form(body: dict, schemas: dict) -> None:
+    body["required"] = True
+    content = body["content"]
+    ref = content["multipart/form-data"]["schema"]["$ref"]
+    form = schemas[ref.rsplit("/", 1)[-1]]
+
+    def nonempty(field: str) -> dict:
+        return {"required": [field], "properties": {field: {"type": "string", "minLength": 1}}}
+
+    prompts = [nonempty(key) for key in ("question", "query", "json_query")]
+    turn = {**nonempty("thread_id"), "anyOf": [*prompts, nonempty("resume")]}
+    # _dispatch_query returns upload results before checking the thread ID for file-only calls.
+    upload = {
+        "required": ["uploaded_files"],
+        "properties": {"uploaded_files": {"type": "array", "minItems": 1}},
+        "not": {"anyOf": prompts},
+    }
+    form["anyOf"] = [turn, upload]
+    fields = {key: value for key, value in form["properties"].items() if key != "uploaded_files"}
+    content["application/x-www-form-urlencoded"] = {
+        "schema": {"type": "object", **turn, "properties": {**fields, **turn["properties"]}}
+    }
+
+
+def _document_legacy_form(method: str, path: str, operation: dict, schemas: dict) -> None:
+    body = operation.get("requestBody")
+    if not body:
+        return
+
+    if (method, path) == ("post", "/query"):
+        _document_query_form(body, schemas)
+
+    # The handlers accept missing form values so they can return their own HTTP 400.
+    field = _REQUIRED_FORM_IDS.get((method, path))
+    if field:
+        body["required"] = True
+        ref = body["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"]
+        form = schemas[ref.rsplit("/", 1)[-1]]
+        form["required"] = [field]
+        form["properties"][field] = {"type": "string", "minLength": 1}
+
+    # Browser clients cannot send a GET body. Keep the wire format for other clients.
+    if method == "get":
+        operation["x-legacy-form"] = operation.pop("requestBody")
 
 
 def _register_extra_schemas(openapi_schema: Dict[str, Any]) -> None:
@@ -205,28 +256,14 @@ def configure_openapi(app: FastAPI) -> None:
                 if not isinstance(operation, dict):
                     continue
                 _strip_authorization_header_param(operation)
-                # OpenAPI 3.x forbids requestBody on GET; strip any emitted by legacy Form(...) params.
-                if method.lower() == "get":
-                    operation.pop("requestBody", None)
-                # Deprecated DELETE routes also use Form(None) for legacy params (user_id, content_id, etc.)
-                # that are actually resolved from the JWT — strip the misleading requestBody.
-                if method.lower() == "delete" and operation.get("deprecated"):
-                    operation.pop("requestBody", None)
+                if operation.get("deprecated"):
+                    _document_legacy_form(method, path, operation, components["schemas"])
                 if (path, method.lower()) in _PUBLIC_OPERATIONS:
                     operation["security"] = []
                 else:
                     operation["security"] = [{"BearerAuth": []}]
 
         openapi_schema["x-socketio"] = _socketio_extension()
-
-        # Remove unreferenced Body_* schemas auto-generated by FastAPI for Form() params
-        # whose requestBody was stripped above (GET and deprecated DELETE routes).
-        import json as _json
-        _spec_text = _json.dumps(openapi_schema)
-        _schemas = openapi_schema.get("components", {}).get("schemas", {})
-        for _name in list(_schemas):
-            if _name.startswith("Body_") and f'"#/components/schemas/{_name}"' not in _spec_text:
-                del _schemas[_name]
 
         app.openapi_schema = openapi_schema
         return app.openapi_schema

@@ -1,5 +1,8 @@
-from typing import Any, Optional
-from pydantic import BaseModel, Field
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field, RootModel
+
+from app.schemas.legacy import LegacyBusyResponse, LegacyQueryResponse
 
 
 class SocketJoinRoomPayload(BaseModel):
@@ -14,10 +17,8 @@ class SocketJoinRoomPayload(BaseModel):
 class SocketQuestionPayload(BaseModel):
     """Client -> Server `question` event payload."""
 
-    question: str = Field(..., description="User question text (required, non-empty).")
-    thread_id: Optional[str] = Field(
-        None, description="Optional conversation thread ID used for room scoping and locking."
-    )
+    question: str = Field(min_length=1, description="User question text.")
+    thread_id: str = Field(min_length=1, description="Conversation ID required by the assistant agent.")
 
 
 class SocketUpdateEvent(BaseModel):
@@ -27,12 +28,23 @@ class SocketUpdateEvent(BaseModel):
     response: Any = Field(..., description="Progress message string or structured response payload.")
 
 
-class SocketResponseEvent(BaseModel):
-    """Server -> Client `response` event emitted on connect, join_room, or final answer."""
+class SocketConnected(BaseModel):
+    message: Literal["Connected successfully"]
 
-    status: Optional[str] = Field(None, description="'completed' for question responses.")
-    response: Optional[Any] = Field(None, description="Final agent response or join confirmation string.")
-    message: Optional[str] = Field(None, description="Connection acknowledgment message.")
+
+class SocketRoomJoined(BaseModel):
+    response: str = Field(description="Room join confirmation.")
+
+
+class SocketQuestionResult(BaseModel):
+    status: Literal["completed"]
+    response: LegacyBusyResponse | LegacyQueryResponse = Field(
+        description="The answer or a busy notice with nested response.status set to 'busy'."
+    )
+
+
+class SocketResponseEvent(RootModel[SocketConnected | SocketRoomJoined | SocketQuestionResult]):
+    """Server response to connect, join_room, or question, including busy threads."""
 
 
 class SocketErrorEvent(BaseModel):

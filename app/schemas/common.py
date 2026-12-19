@@ -21,6 +21,20 @@ class MessageResponse(BaseModel):
     message: str = Field(..., description="Operation outcome message.")
 
 
+class Proposal(BaseModel):
+    kind: str = Field(
+        description="Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy', or 'galaxy-install').",
+        examples=["galaxy-install"],
+    )
+    data: Any = Field(
+        description=(
+            "Proposal payload. For 'galaxy-install', the ToolShed repository is identified by "
+            "owner and name, with description and tool_ids from the search result."
+        ),
+        examples=[{"owner": "example", "name": "demo_tool", "description": "Demo tool", "tool_ids": ["demo"]}],
+    )
+
+
 class ResourceRef(BaseModel):
     """Reference to an annotation, hypothesis, or file resource attached to a thread."""
 

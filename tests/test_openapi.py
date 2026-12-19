@@ -9,6 +9,7 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
+from jsonschema import Draft202012Validator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -138,6 +139,49 @@ def test_get_operations_have_no_request_body(openapi_spec):
             assert "requestBody" not in item["get"], f"GET {path} must not have requestBody"
 
 
+def test_legacy_query_requires_a_thread_except_for_uploads(openapi_spec):
+    spec, _ = openapi_spec
+    body = spec["paths"]["/query"]["post"]["requestBody"]
+    assert body["required"]
+    for media_type, entry in body["content"].items():
+        validator = Draft202012Validator({**entry["schema"], "components": spec["components"]})
+        for field in ("question", "query", "resume", "json_query"):
+            validator.validate({"thread_id": "thread-1", field: "value"})
+            assert not validator.is_valid({field: "value"})
+        assert not validator.is_valid({"thread_id": "thread-1"})
+        upload = {"uploaded_files": ["document.pdf"]}
+        assert validator.is_valid(upload) == (media_type == "multipart/form-data")
+        assert not validator.is_valid({**upload, "question": "Summarize this"})
+
+
+def test_delete_content_requires_form_id(openapi_spec):
+    spec, _ = openapi_spec
+    body = spec["paths"]["/delete_content"]["delete"]["requestBody"]
+    assert body["required"]
+    schema = body["content"]["application/x-www-form-urlencoded"]["schema"]
+    validator = Draft202012Validator({**schema, "components": spec["components"]})
+    validator.validate({"content_id": "doc-1"})
+    validator.validate({"content_id": "doc-1", "content_type": "web"})
+    for invalid in ({}, {"content_id": None}, {"content_id": ""}):
+        assert not validator.is_valid(invalid)
+
+
+@pytest.mark.parametrize("path, field", [("/audio/summary", "content_id"), ("/audio/query", "query_id")])
+def test_legacy_audio_form_and_response_types(openapi_spec, path, field):
+    spec, _ = openapi_spec
+    operation = spec["paths"][path]["get"]
+    body = operation["x-legacy-form"]
+    assert body["required"]
+    schema = body["content"]["application/x-www-form-urlencoded"]["schema"]
+    validator = Draft202012Validator({**schema, "components": spec["components"]})
+    validator.validate({field: "id-1"})
+    assert not validator.is_valid({})
+    responses = operation["responses"]
+    assert set(responses["200"]["content"]) == {"audio/mpeg"}
+    assert responses["200"]["content"]["audio/mpeg"]["schema"]["format"] == "binary"
+    assert "application/json" in responses["400"]["content"]
+
+
 def test_all_schema_refs_resolve(openapi_spec):
     spec, _ = openapi_spec
     defined = set(spec["components"]["schemas"].keys())
@@ -165,6 +209,47 @@ def test_v1_request_bodies_and_legacy_deprecation(openapi_spec):
                 assert op.get("deprecated") is True, f"{method.upper()} {path} should be deprecated"
 
 
+def test_record_message_requires_one_run_or_install(openapi_spec):
+    spec, _ = openapi_spec
+    operation = spec["paths"]["/v1/threads/{thread_id}/messages"]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    validator = Draft202012Validator({**schema, "components": spec["components"]})
+    run = {"type": "run", "kind": "galaxy", "id": "run-1"}
+    files = {"type": "files", "files": [{"id": "output-1"}]}
+    install = {"type": "install", "id": "install-1", "status": "installing"}
+
+    for parts in ([run], [run, files], [install]):
+        validator.validate({"parts": parts})
+    for parts in ([], [files], [run, install], [run, run], [install, install], [{"id": "install-1"}]):
+        assert not validator.is_valid({"parts": parts})
+
+
+def test_install_messages_and_proposals_match_thread_responses(openapi_spec):
+    from app.routes import _format_v1_message
+
+    spec, _ = openapi_spec
+    operation = spec["paths"]["/v1/threads/{thread_id}/messages"]["post"]
+    schema = operation["responses"]["201"]["content"]["application/json"]["schema"]
+    validator = Draft202012Validator({**schema, "components": spec["components"]})
+    for result in (
+        {"status": "installed", "tools": [{"id": "demo", "name": "Demo"}]},
+        {"status": "failed", "error": "Repository unavailable"},
+    ):
+        stored = {"role": "system", "install_part": {"id": "install-1", **result}}
+        message = _format_v1_message("thread-1", stored, 0)
+        validator.validate(message)
+        assert message["parts"] == [{"type": "install", "id": "install-1", **result}]
+
+    data = {"owner": "example", "name": "demo_tool", "description": "Demo tool", "tool_ids": ["demo"]}
+    stored = {"role": "assistant", "proposals": [{"kind": "galaxy-install", "data": data}]}
+    message = _format_v1_message("thread-1", stored, 1)
+    validator.validate(message)
+    assert message["parts"][-1]["title"] == "Install example/demo_tool"
+    for name in ("ProposalPart", "LegacyProposalItem"):
+        fields = spec["components"]["schemas"][name]["properties"]
+        assert "galaxy-install" in fields["kind"]["description"]
+
+
 def test_socketio_documented_in_openapi(openapi_spec):
     spec, _ = openapi_spec
     assert "/socket.io/" in spec["info"]["description"]
@@ -177,6 +262,25 @@ def test_socketio_documented_in_openapi(openapi_spec):
         "question",
     }
     assert set(socketio_ext["server_events"].keys()) == {"response", "update", "error"}
+
+
+def test_socket_question_and_response_envelopes(openapi_spec):
+    spec, _ = openapi_spec
+    events = spec["x-socketio"]
+    question = events["client_events"]["question"]["payload"]
+    request = Draft202012Validator({**question, "components": spec["components"]})
+    request.validate({"question": "Hello", "thread_id": "thread-1"})
+    for invalid in ({"question": "Hello"}, {"question": "Hello", "thread_id": ""}, {"thread_id": "thread-1"}):
+        assert not request.is_valid(invalid)
+
+    response = events["server_events"]["response"]["payload"]
+    reply = Draft202012Validator({**response, "components": spec["components"]})
+    reply.validate({"message": "Connected successfully"})
+    reply.validate({"response": "user sam joined room"})
+    reply.validate({"status": "completed", "response": {"text": "Answer"}})
+    busy = {"text": "Still working", "json_format": None, "status": "busy"}
+    reply.validate({"status": "completed", "response": busy})
+    assert not reply.is_valid({"status": "busy", "response": busy})
 
 
 def test_exported_openapi_files_match_app(openapi_spec):

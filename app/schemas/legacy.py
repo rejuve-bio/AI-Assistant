@@ -1,6 +1,8 @@
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.common import Proposal
+
 
 class ConfirmationOption(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -14,11 +16,8 @@ class ConfirmationPrompt(BaseModel):
     allow_free_text: bool = Field(True, description="Whether free-text `question` replies are also accepted.")
 
 
-class LegacyProposalItem(BaseModel):
+class LegacyProposalItem(Proposal):
     model_config = ConfigDict(extra="allow")
-
-    kind: str = Field(..., description="Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy').")
-    data: Any = Field(..., description="Proposal data payload.")
 
 
 class LegacyQueryResponse(BaseModel):
@@ -42,7 +41,7 @@ class LegacyQueryResponse(BaseModel):
 class LegacyBusyResponse(BaseModel):
     text: str = Field(..., description="Busy notice explaining a previous request is still running.")
     json_format: Optional[Any] = None
-    status: Literal["busy"] = "busy"
+    status: Literal["busy"]
 
 
 class UserDocumentItem(BaseModel):

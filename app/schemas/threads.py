@@ -2,7 +2,7 @@ from typing import Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.common import ResourceRef, ThreadContext
+from app.schemas.common import Proposal, ResourceRef, ThreadContext
 
 
 class TextPart(BaseModel):
@@ -21,12 +21,10 @@ class AboutPart(BaseModel):
     id: str = Field(..., description="Referenced resource identifier.")
 
 
-class ProposalPart(BaseModel):
+class ProposalPart(Proposal):
     type: Literal["proposal"] = "proposal"
     id: str = Field(..., description="Deterministic proposal identifier within the thread.")
-    kind: str = Field(..., description="Proposal kind ('annotation', 'hypothesis', 'hypothesis-project', 'galaxy').")
     title: str = Field(..., description="Human-readable proposal title.")
-    data: Any = Field(..., description="Structured proposal payload.")
     replaces: str | None = Field(None, description="Prior proposal ID superseded by this proposal.")
 
 
@@ -47,9 +45,21 @@ class ContextPart(BaseModel):
 class RunPart(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    type: Literal["run"] = "run"
+    type: Literal["run"]
     kind: str | None = Field(None, description="Executed run kind ('annotation', 'hypothesis', 'galaxy', etc.).")
     id: str | None = Field(None, description="Created/executed resource identifier.")
+
+
+class InstallPart(BaseModel):
+    """Galaxy ToolShed installation status recorded in the thread."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Literal["install"]
+    id: str | None = Field(None, description="Galaxy installation identifier.")
+    status: str | None = Field(None, description="Installation state, e.g. 'installing', 'installed', or 'failed'.")
+    tools: list[dict[str, Any]] | None = Field(None, description="Installed tools with their IDs and names.")
+    error: str | None = Field(None, description="Reason the installation failed.")
 
 
 V1MessagePart = Union[
@@ -60,6 +70,7 @@ V1MessagePart = Union[
     QuickRepliesPart,
     ContextPart,
     RunPart,
+    InstallPart,
 ]
 
 
@@ -117,7 +128,7 @@ class ThreadContextUpdateRequest(BaseModel):
 
 
 class RecordRunFilesPart(BaseModel):
-    type: Literal["files"] = "files"
+    type: Literal["files"]
     files: list[dict[str, Any]] = Field(default_factory=list, description="Output files produced by the run.")
 
 
@@ -125,8 +136,18 @@ class RecordThreadRunRequest(BaseModel):
     """Request body for POST /v1/threads/{thread_id}/messages."""
 
     client_message_id: str | None = Field(None, description="Optional idempotency key.")
-    parts: list[RunPart | RecordRunFilesPart] = Field(
-        ..., description="Must contain exactly one 'run' part, plus an optional 'files' part."
+    parts: list[RunPart | InstallPart | RecordRunFilesPart] = Field(
+        description="Exactly one 'run' or 'install' part. Only runs use an optional 'files' part.",
+        json_schema_extra={
+            "contains": {"properties": {"type": {"enum": ["run", "install"]}}, "required": ["type"]},
+            "minContains": 1,
+            "maxContains": 1,
+        },
+        examples=[
+            [{"type": "run", "kind": "galaxy", "id": "run-1"}],
+            [{"type": "install", "id": "install-1", "status": "installed", "tools": [{"id": "demo", "name": "Demo"}]}],
+            [{"type": "install", "id": "install-2", "status": "failed", "error": "Repository unavailable"}],
+        ],
     )
 
 
