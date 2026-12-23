@@ -6,7 +6,7 @@ from typing import Any, Dict
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph import StateGraph, END
-from langgraph.types import Send
+from langgraph.types import Send, Command
 
 from app.agents.state import AgentState, UNRESOLVED_MARKER, RESET
 from app.agents.tools import TOOL_RUNNERS, grounding_violation, openai_tool_defs
@@ -42,10 +42,8 @@ class WorkflowMixin:
             "orchestrator", self._route_from_orchestrator,
             {"finalizer": "finalizer", "run_tool": "run_tool"},
         )
-        workflow.add_conditional_edges(
-            "run_tool", self._route_after_tool,
-            {"orchestrator": "orchestrator", "finalizer": "finalizer"},
-        )
+        # run_tool routes itself via Command(goto=...) in _run_tool/_next_node_after_tool,
+        # since a shared-state conditional edge can't give parallel tool calls their own routing.
         workflow.add_edge("finalizer", END)
         return workflow
 
@@ -107,15 +105,21 @@ class WorkflowMixin:
                         cols = ", ".join(summary.get("columns") or []) or "none detected"
                         preview_lines = summary["first_lines"]
                         line_estimate = summary.get("line_estimate")
+                        variant_count = summary.get("variant_count")
+                        count_exact = summary.get("count_exact")
                         size = r.get("size")
                         incomplete = isinstance(line_estimate, int) and line_estimate > len(preview_lines)
                         full_text = None
                         if incomplete and isinstance(size, (int, float)) and size <= 60000:
                             full_text = self.file_service.get_content(token, rid)
+                        count_note = (
+                            f", {variant_count} variants ({'exact' if count_exact else 'estimate'})"
+                            if variant_count is not None else ""
+                        )
                         if full_text:
                             lines.append(
                                 f"- file {rid} ({name}), columns: {cols}, "
-                                f"{line_estimate} lines, full content:\n{full_text}"
+                                f"{line_estimate} lines{count_note}, full content:\n{full_text}"
                             )
                         else:
                             trunc = (
@@ -127,7 +131,7 @@ class WorkflowMixin:
                             preview_text = "\n".join(preview_lines)
                             lines.append(
                                 f"- file {rid} ({name}), columns: {cols}, "
-                                f"~{line_estimate} lines{trunc}, content:\n{preview_text}"
+                                f"~{line_estimate} lines{count_note}{trunc}, content:\n{preview_text}"
                             )
                     else:
                         is_textlike = content_type.startswith("text/") or content_type in (
@@ -469,30 +473,33 @@ class WorkflowMixin:
         "galaxy_install_tool", "galaxy_install_status",
     }
 
-    def _run_tool(self, state: AgentState) -> Dict[str, Any]:
+    def _run_tool(self, state: AgentState) -> Command:
         tc = state["current_tool_call"]
         name, arguments, call_id = tc["name"], tc["args"], tc["id"]
         logger.info(f"[STEP] running tool: {name}({arguments})")
 
         if name not in TOOL_RUNNERS:
             content = f"{UNRESOLVED_MARKER}'{name}' is not a real tool. Available tools: {', '.join(TOOL_RUNNERS)}."
-            return {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=content)]}
+            update = {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=content)]}
+            return Command(update=update, goto=self._next_node_after_tool(name, content, update, state))
 
         violation = grounding_violation(name, arguments, state)
         if violation:
             logger.warning(f"Rejected ungrounded tool call {name}({arguments}): {violation}")
-            return {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=f"{UNRESOLVED_MARKER}{violation}")]}
+            content = f"{UNRESOLVED_MARKER}{violation}"
+            update = {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=content)]}
+            return Command(update=update, goto=self._next_node_after_tool(name, content, update, state))
 
         prior_result = None if name in self._NEVER_CACHE else self._find_prior_tool_result(
             self._recent_messages(state.get("messages") or []), name, arguments
         )
         if prior_result is not None:
             logger.info(f"[STEP] tool {name} reused a prior result instead of re-running it")
-            update = {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=prior_result)]}
+            update = {"error": "", "messages": [ToolMessage(tool_call_id=call_id, name=name, content=prior_result)]}
             prior_proposal = self._find_prior_proposal(state, name, arguments)
             if prior_proposal is not None:
                 update["proposals"] = [prior_proposal]
-            return update
+            return Command(update=update, goto=self._next_node_after_tool(name, prior_result, update, state))
 
         runner = getattr(self, TOOL_RUNNERS[name])
         result = runner(arguments, state)
@@ -503,13 +510,13 @@ class WorkflowMixin:
         else:
             logger.info(f"[STEP] tool {name} finished: {preview!r}")
 
+        content = result.get("content", "")
         update = dict(result.get("state_update") or {})
-        update["messages"] = [ToolMessage(tool_call_id=call_id, name=name, content=result.get("content", ""))]
+        update["messages"] = [ToolMessage(tool_call_id=call_id, name=name, content=content)]
         if result.get("agent_name"):
             update["agents_completed"] = [result["agent_name"]]
-        if result.get("error"):
-            update["error"] = result["error"]
-        return update
+        update["error"] = result.get("error") or ""
+        return Command(update=update, goto=self._next_node_after_tool(name, content, update, state))
 
     @staticmethod
     def _find_prior_tool_result(messages: list, name: str, arguments: dict):
@@ -534,25 +541,18 @@ class WorkflowMixin:
                 return {"kind": entry["kind"], "data": entry["data"]}
         return None
 
-    def _route_after_tool(self, state: AgentState) -> str:
-        just_ran = (state.get("current_tool_call") or {}).get("name")
-        messages = state.get("messages") or []
-        last = messages[-1] if messages else None
-        just_rejected = (
-            isinstance(last, ToolMessage)
-            and isinstance(last.content, str)
-            and last.content.startswith(UNRESOLVED_MARKER)
-        )
+    _NEEDS_SYNTHESIS = {"galaxy_search", "search_literature"}
+
+    def _next_node_after_tool(self, name: str, content: Any, update: Dict[str, Any], state: AgentState) -> str:
+        just_rejected = isinstance(content, str) and content.startswith(UNRESOLVED_MARKER)
         if just_rejected:
             logger.info("[STEP] a tool call was rejected/errored -- routing back to the orchestrator instead of finalizing")
             return "orchestrator"
         if state.get("one_round_only") and state.get("loop_iterations", 0) <= 1:
-            if just_ran != "galaxy_search":
+            if name not in self._NEEDS_SYNTHESIS:
                 return "finalizer"
-            logger.info("[STEP] galaxy_search alone isn't a final answer -- continuing past the one-round cutoff")
-        before = state.get("proposals_before_round")
-        if before is not None and len(state.get("proposals") or []) > before:
-            # A new proposal just came back -- that's the answer, stop looping.
+            logger.info(f"[STEP] {name} alone isn't a final answer -- continuing past the one-round cutoff")
+        if update.get("proposals"):
             logger.info("[STEP] a new proposal just came back -- finalizing instead of looping")
             return "finalizer"
         return "orchestrator"

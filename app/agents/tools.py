@@ -788,7 +788,7 @@ class ToolsMixin:
         response = result.get("hypothesis_response") or {}
         if result.get("failed"):
             return {
-                "content": response.get("text", UNAVAILABLE_TEXT),
+                "content": f"{UNRESOLVED_MARKER}{response.get('text', UNAVAILABLE_TEXT)}",
                 "error": result.get("error"),
                 "state_update": {"hypothesis_response": response},
             }
@@ -833,7 +833,7 @@ class ToolsMixin:
 
         project_id = arguments.get("project_id") or auto_project_id
         if not project_id:
-            return {"content": "No GWAS project has been matched in this thread yet -- call generate_hypothesis with a phenotype first."}
+            return {"content": f"{UNRESOLVED_MARKER}No GWAS project has been matched in this thread yet -- call generate_hypothesis with a phenotype first."}
 
         emit_to_user(user=state["user_id"], message="Reading the project's real credible sets...", thread_id=state.get("thread_id"))
         result = self.hypothesis_generation.list_credible_set_variants(state.get("token"), project_id)
@@ -888,7 +888,7 @@ class ToolsMixin:
         if not items:
             return {
                 "content": (
-                    f"No installed Galaxy tool or workflow matched '{query}'. "
+                    f"{UNRESOLVED_MARKER}No installed Galaxy tool or workflow matched '{query}'. "
                     "Check the ToolShed with galaxy_toolshed_search before telling the "
                     "user it's unavailable -- it may just not be installed yet."
                 )
@@ -899,7 +899,7 @@ class ToolsMixin:
         ]
         return {
             "content": (
-                "Matching Galaxy tools/workflows:\n" + "\n".join(lines) + "\n\n"
+                f"{UNRESOLVED_MARKER}Matching Galaxy tools/workflows:\n" + "\n".join(lines) + "\n\n"
                 "Confirming it exists is NOT enough to answer the user -- call "
                 "galaxy_describe on the real target next (and galaxy_thread_files "
                 "if a data input might already be satisfied), then build the "

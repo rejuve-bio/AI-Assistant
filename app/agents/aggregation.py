@@ -11,6 +11,30 @@ logger = logging.getLogger(__name__)
 
 
 class AggregationMixin:
+    @staticmethod
+    def _text_for_new_proposal(state: AgentState, messages: list):
+        before = state.get("proposals_before_round")
+        proposals = state.get("proposals") or []
+        if before is None or len(proposals) <= before:
+            return None
+        newest = proposals[-1]
+        tool_name, tool_args = newest.get("tool"), newest.get("arguments")
+        if not tool_name:
+            return None
+        for m in reversed(messages):
+            if not isinstance(m, AIMessage) or not m.tool_calls:
+                continue
+            for tc in m.tool_calls:
+                if tc["name"] != tool_name or tc["args"] != tool_args:
+                    continue
+                for later in messages:
+                    if isinstance(later, ToolMessage) and later.tool_call_id == tc["id"]:
+                        content = later.content
+                        if isinstance(content, str) and not content.startswith(UNRESOLVED_MARKER):
+                            return content
+                return None
+        return None
+
     def _finalize_response(self, state: AgentState) -> Dict[str, Any]:
         user_id = state.get("user_id")
         messages = state.get("messages", [])
@@ -19,16 +43,18 @@ class AggregationMixin:
         if isinstance(last, AIMessage) and (last.content or "").strip():
             text = last.content
         else:
-            text = "I don't have a response for that."
-            for m in reversed(messages):
-                if isinstance(m, HumanMessage):
-                    break
-                if isinstance(m, ToolMessage):
-                    content = m.content if isinstance(m.content, str) else str(m.content)
-                    if content.startswith(UNRESOLVED_MARKER):
-                        continue
-                    text = content
-                    break
+            text = self._text_for_new_proposal(state, messages)
+            if text is None:
+                text = "I don't have a response for that."
+                for m in reversed(messages):
+                    if isinstance(m, HumanMessage):
+                        break
+                    if isinstance(m, ToolMessage):
+                        content = m.content if isinstance(m.content, str) else str(m.content)
+                        if content.startswith(UNRESOLVED_MARKER):
+                            continue
+                        text = content
+                        break
 
         response = {"text": text, "json_format": None}
         baseline = state.get("proposals_baseline") or 0
