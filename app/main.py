@@ -18,6 +18,7 @@ from .agents import (
 )
 from .agents.state import ANALYZING_MSG
 from .storage.redis import redis_manager
+from .request_log import capture_request_trace, log_request
 from typing import List, Any, Dict, Optional
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
@@ -96,70 +97,86 @@ class AiAssistance(
             f"Agent called with message: {message}, user_id: {user_id}, thread_id: {thread_id}, "
             f"content_ids: {content_ids}, graph_id: {graph_id}, urls: {urls}"
         )
-        try:
-            thread_summary = self.store.get_thread_summary(thread_id, user_id)
-            thread_context = (thread_summary or {}).get("context") or {}
-            thread_species = thread_context.get("species")
-            thread_sources = thread_context.get("sources")
-            selected_resources = thread_context.get("resources") or []
-            generated_resources = (thread_summary or {}).get("generated_resources") or []
-            seen = set()
-            thread_resources = []
-            for r in generated_resources + selected_resources:
-                key = (r.get("kind"), r.get("id"))
-                if key not in seen:
-                    seen.add(key)
-                    thread_resources.append(r)
-            initial_state = {
-                "messages": [],
-                "user_query": message,
-                "user_id": user_id,
-                "thread_id": thread_id,
-                "propose_only": propose_only,
-                "thread_species": thread_species,
-                "thread_sources": thread_sources,
-                "thread_resources": thread_resources,
-                "token": token,
-                "response": {"text": "", "json_format": None},
-                "error": "",
-                "content_ids": content_ids,
-                "graph_id": graph_id,
-                "urls": urls,
-                "resource": resource,
-                "attached_files": attached_files or [],
-                "annotation_response": None,
-                "rag_response": None,
-                "galaxy_response": None,
-                "biogpt_response": None,
-                "content_retrieval_response": None,
-                "hypothesis_response": None,
-                "pubmed_response": None,
-                "clinical_trials_response": None,
-                "consensus_result": None,
-                "proposals": [],
-                "proposals_baseline": 0,
-                "agents_completed": [],
-                "loop_iterations": 0,
-                "one_round_only": None,
-                "current_tool_call": None,
-            }
+        result = None
+        response = None
+        with capture_request_trace() as trace:
+            try:
+                thread_summary = self.store.get_thread_summary(thread_id, user_id)
+                thread_context = (thread_summary or {}).get("context") or {}
+                thread_species = thread_context.get("species")
+                thread_sources = thread_context.get("sources")
+                selected_resources = thread_context.get("resources") or []
+                generated_resources = (thread_summary or {}).get("generated_resources") or []
+                seen = set()
+                thread_resources = []
+                for r in generated_resources + selected_resources:
+                    key = (r.get("kind"), r.get("id"))
+                    if key not in seen:
+                        seen.add(key)
+                        thread_resources.append(r)
+                initial_state = {
+                    "messages": [],
+                    "user_query": message,
+                    "user_id": user_id,
+                    "thread_id": thread_id,
+                    "propose_only": propose_only,
+                    "thread_species": thread_species,
+                    "thread_sources": thread_sources,
+                    "thread_resources": thread_resources,
+                    "token": token,
+                    "response": {"text": "", "json_format": None},
+                    "error": "",
+                    "content_ids": content_ids,
+                    "graph_id": graph_id,
+                    "urls": urls,
+                    "resource": resource,
+                    "attached_files": attached_files or [],
+                    "annotation_response": None,
+                    "rag_response": None,
+                    "galaxy_response": None,
+                    "biogpt_response": None,
+                    "content_retrieval_response": None,
+                    "hypothesis_response": None,
+                    "pubmed_response": None,
+                    "clinical_trials_response": None,
+                    "consensus_result": None,
+                    "proposals": [],
+                    "proposals_baseline": 0,
+                    "agents_completed": [],
+                    "loop_iterations": 0,
+                    "one_round_only": None,
+                    "current_tool_call": None,
+                }
 
-            config = {"configurable": {"thread_id": thread_id}}
-            result = self.app.invoke(initial_state, config=config, durability="sync")
+                config = {"configurable": {"thread_id": thread_id}}
+                result = self.app.invoke(initial_state, config=config, durability="sync")
 
-            response = self._extract_response_or_interrupt(result, config)
-            logger.info(f"Agent completed successfully for user: {user_id}")
-            return response
+                response = self._extract_response_or_interrupt(result, config)
+                logger.info(f"Agent completed successfully for user: {user_id}")
+                return response
 
-        except Exception as e:
-            logger.error("Error in agent processing", exc_info=True)
-            error_response = {
-                "text": f"I apologize, but I encountered an error while processing your request: {str(e)}",
-                "json_format": None,
-                "agents_completed": []
-            }
-            emit_to_user(user=user_id, message=error_response, status="error", thread_id=thread_id)
-            return error_response
+            except Exception as e:
+                logger.error("Error in agent processing", exc_info=True)
+                error_response = {
+                    "text": f"I apologize, but I encountered an error while processing your request: {str(e)}",
+                    "json_format": None,
+                    "agents_completed": []
+                }
+                emit_to_user(user=user_id, message=error_response, status="error", thread_id=thread_id)
+                response = error_response
+                return error_response
+
+            finally:
+                response = response or {}
+                log_request({
+                    "thread_id": thread_id,
+                    "user_id": user_id,
+                    "question": message,
+                    "tools_used": (result or {}).get("agents_completed") or response.get("agents_completed") or [],
+                    "status": response.get("status"),
+                    "num_proposals": len(response.get("proposals") or []),
+                    "text": response.get("text"),
+                }, trace.lines)
 
     @staticmethod
     def _pending_question(state) -> Dict[str, Any]:
