@@ -63,6 +63,7 @@ Let's think step by step to extract the relevant information needed to build the
 - Never grab the property from the schema
 - Never infer an id from your knowledge
 - **NEVER create nodes for entities not explicitly named in the user query — do NOT add similar or related entities based on your own knowledge**
+- **When a gene's position is described only by a cytogenetic band/locus name (e.g. "19p13.11", "6p21") and the query also names specific variant(s)/other entities to relate it to, do NOT add the band as a gene property filter.** A cytoband is an approximate human-readable region label, not a literal database field value, and a property filter on it can never resolve. Let the relationship to the named variant(s) alone determine the gene instead.
 
 ### LIST DETECTION RULES:
 - If the query provides multiple values for the same node type (e.g. a list of gene names), treat them as a SINGLE list node — do NOT create one node per value.
@@ -88,6 +89,11 @@ Let's think step by step to extract the relevant information needed to build the
   - "Show me transcripts of gene BRCA1" → ADD transcribed_to relationship
   - "What TAD does FTO sit in?" → ADD in_tad_region relationship
   - "Find transcript ENST00000441515" → NO relationships (just the transcript)
+- **When several relationships in the schema could connect the same two node types (e.g. a variant/snp to a gene can be `closest_gene`, `eqtl_association`, `upstream_of`, `downstream_of`, or `located_in`), pick based on what the query is actually asking, not just node types:**
+  - "causal"/"responsible"/"associated" gene at a locus or variant (a GWAS-style causal-gene question, not specifically about expression) → prefer `closest_gene`, the standard nearest-gene convention.
+  - A question specifically about gene expression/regulation → `eqtl_association`.
+  - A question specifically about relative position (upstream/downstream/within the gene body) → `upstream_of`/`downstream_of`/`located_in` as named.
+  - Never default to `eqtl_association` just because it's an available relationship between the two node types -- it is correct only for a real expression question.
 
 ### RESPONSE FORMAT:
 Provide your response in the following format:
