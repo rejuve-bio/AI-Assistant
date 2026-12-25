@@ -37,11 +37,17 @@ spec:
                 name: ai-assistant-secrets
           volumeMounts:
             - name: static
-              mountPath: /static 
-              
+              mountPath: /static
+            - name: logs
+              mountPath: /AI-Assistant/logfiles
+
       volumes:
         - name: static
           emptyDir: {}
+        - name: logs
+          hostPath:
+            path: /var/log/ai-assistant
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service
