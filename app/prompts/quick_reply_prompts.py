@@ -22,6 +22,12 @@ QUICK_REPLIES_PROMPT = (
     "a well-known GWAS example). If the proposal doesn't actually "
     "match anything yet (no project/variant/gene named), suggest "
     "narrowing or correcting what WAS asked instead -- not a "
-    "substitute topic. "
+    "substitute topic. Never suggest something the proposal text above "
+    "already states as done or already answered -- e.g. if it already "
+    "reports a gene's expression in a tissue, don't suggest asking to "
+    "check that same expression again. Prefer a genuinely open next step "
+    "(a part of the original question not yet covered, like a second "
+    "locus/variant/gene the user also asked about) over repeating what's "
+    "already in the text. "
     "Return ONLY the 2 suggestions, one per line, no numbering, no extra text."
 )

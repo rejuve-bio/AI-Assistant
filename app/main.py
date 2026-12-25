@@ -7,7 +7,6 @@ from .socket_manager import emit_to_user
 from .Galaxy_integration.galaxy import GalaxyHandler
 from .Galaxy_integration.galaxy_runs_api import GalaxyRunsAPI
 from .file_service.client import FileServiceClient
-from .biogpt_agent.biogpt import BioGPTAgent
 from .rag.literature_consensus import LiteratureConsensusAnalyzer
 from .agents import (
     ToolsMixin,
@@ -60,7 +59,6 @@ class AiAssistance(
         self.galaxy_runs_api = GalaxyRunsAPI()
         self.file_service = FileServiceClient()
         self.embedding_model = embedding_model
-        self.biogpt = BioGPTAgent(basic_llm=basic_llm, advanced_llm=advanced_llm)
         self.consensus_analyzer = LiteratureConsensusAnalyzer(basic_llm)
 
         logger.info(
@@ -134,7 +132,6 @@ class AiAssistance(
                     "annotation_response": None,
                     "rag_response": None,
                     "galaxy_response": None,
-                    "biogpt_response": None,
                     "content_retrieval_response": None,
                     "hypothesis_response": None,
                     "pubmed_response": None,

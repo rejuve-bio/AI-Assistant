@@ -35,6 +35,15 @@ class Neo4jConnection:
         if driver:
             driver.close()
 
+    @staticmethod
+    def _min_similarity_for(search_value: str, base_threshold: float) -> float:
+        length = len(search_value)
+        if length <= 3:
+            return max(base_threshold, 0.97)
+        if length <= 5:
+            return max(base_threshold, 0.9)
+        return base_threshold
+
     def get_similar_property_values_batch(self, label: str,
                                           property_key: str,
                                           search_values: List[str],
@@ -86,7 +95,11 @@ class Neo4jConnection:
                     result = session.run(query, search_values=remaining, threshold=threshold)
                     for record in result:
                         sv = record["search_value"]
-                        batch[sv] = [(m["value"], round(m["similarity"], 2)) for m in record["top_matches"]]
+                        min_similarity = self._min_similarity_for(sv, threshold)
+                        batch[sv] = [
+                            (m["value"], round(m["similarity"], 2))
+                            for m in record["top_matches"] if m["similarity"] >= min_similarity
+                        ]
                 for sv in search_values:
                     if sv not in batch:
                         batch[sv] = []
@@ -100,13 +113,6 @@ class Neo4jConnection:
     def get_ids_for_property_values_batch(self, label: str,
                                           property_key: str,
                                           values: List[str]) -> dict:
-        """Direct exact-match id lookup -- no fuzzy search, no disambiguation.
-
-        Returns {value: {"id": db_id or None, "candidate_count": n}} so a
-        caller can tell an unambiguous hit (count == 1) from one it would
-        be wrong to silently resolve. Cheap enough to run during propose:
-        a single indexed match, not a query execution.
-        """
         logger.info(f"Resolving database id for {len(values)} value(s) in '{label}.{property_key}'.")
 
         query = f"""

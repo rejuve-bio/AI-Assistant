@@ -8,7 +8,6 @@ from langgraph.types import interrupt
 
 from app.agents.state import AgentState, ANALYZING_MSG, KNOWLEDGE_BASE, UNRESOLVED_MARKER
 from app.agents.subgraphs.annotation import ABANDONED, build_annotation_subgraph
-from app.agents.subgraphs.biogpt import build_biogpt_subgraph
 from app.agents.subgraphs.content_retrieval import build_content_retrieval_subgraph
 from app.agents.subgraphs.galaxy import build_galaxy_subgraph
 from app.agents.subgraphs.hypothesis import (
@@ -16,7 +15,7 @@ from app.agents.subgraphs.hypothesis import (
     UNAVAILABLE_TEXT,
     build_hypothesis_subgraph,
 )
-from app.agents.subgraphs.literature import RAG, build_literature_subgraph
+from app.agents.subgraphs.literature import PUBMED, build_literature_subgraph
 from app.Galaxy_integration.galaxy_proposal import propose_galaxy_run
 from app.prompts.rag_prompts import SEARCH_TERM_EXTRACTION_PROMPT
 from app.rag.literature_consensus import LiteratureConsensusAnalyzer, format_consensus_narrative
@@ -63,7 +62,7 @@ TOOL_SPECS = [
     },
     {
         "name": "search_literature",
-        "description": "Search the knowledge base, PubMed, and ClinicalTrials.gov for papers and trials matching a topic. Can also analyze scientific consensus and contradictions across whatever it retrieves, when evaluate_consensus is set.",
+        "description": "Search PubMed and ClinicalTrials.gov for real papers and trials matching a topic -- never Rejuve.Bio's own platform knowledge base (use rejuvebio_info for that). Can also analyze scientific consensus and contradictions across whatever it retrieves, when evaluate_consensus is set.",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "the search topic or scientific claim to evaluate"},
             "evaluate_consensus": {
@@ -92,7 +91,7 @@ TOOL_SPECS = [
             "platform do'), even if the wording sounds biology-related just "
             "because of the name. NEVER answer such a question directly from "
             "your own general knowledge -- always call this first, and never "
-            "use search_literature/run_biogpt for this (they search PubMed/"
+            "use search_literature for this (it searches PubMed/"
             "ClinicalTrials/general biomedical knowledge, not this platform's "
             "own information, and will return irrelevant results)."
         ),
@@ -143,12 +142,12 @@ TOOL_SPECS = [
             "for an example/candidate/real lead variant for a project "
             "already matched earlier in this thread (e.g. 'give me an "
             "example lead variant I can use', 'what variants are available "
-            "for this project'). NEVER use search_literature or run_biogpt "
+            "for this project'). NEVER use search_literature "
             "to guess a variant for an existing project -- a variant from "
             "general biomedical knowledge is very unlikely to be one of "
             "this specific project's own analyzed credible sets, so it "
-            "would fail to match anyway. Only reach for search_literature/"
-            "run_biogpt afterward, to describe one of THESE real variants "
+            "would fail to match anyway. Only reach for search_literature "
+            "afterward, to describe one of THESE real variants "
             "in more depth once the user has picked one."
         ),
         "parameters": {"type": "object", "properties": {
@@ -392,22 +391,6 @@ TOOL_SPECS = [
         }, "required": ["target_type", "target_id"]},
     },
     {
-        "name": "run_biogpt",
-        "description": (
-            "Ask the fine-tuned BioGPT model a direct biomedical question, "
-            "from its own general training -- never a source of the "
-            "assistant's own stored GWAS project data. Do NOT use this to "
-            "name a 'real'/'example' lead variant for one of the "
-            "assistant's own GWAS projects (use list_lead_variants for "
-            "that instead) -- a variant BioGPT names from general "
-            "knowledge is very unlikely to be one of that project's own "
-            "analyzed credible sets."
-        ),
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "the biomedical question"},
-        }, "required": ["query"]},
-    },
-    {
         "name": "retrieve_content",
         "description": (
             "Retrieve content already attached to this conversation -- an existing "
@@ -484,7 +467,6 @@ TOOL_RUNNERS = {
     "galaxy_thread_files": "run_galaxy_thread_files",
     "galaxy_validate": "run_galaxy_validate",
     "propose_galaxy_run": "run_propose_galaxy",
-    "run_biogpt": "run_biogpt_tool",
     "retrieve_content": "run_retrieve_content",
     "kg_overview": "run_kg_overview",
     "explain_resource": "run_explain_resource",
@@ -680,7 +662,7 @@ class ToolsMixin:
             "user_id": state["user_id"],
             "thread_id": state.get("thread_id"),
             "content_ids": state.get("content_ids"),
-            "sources": [RAG],
+            "sources": [PUBMED],
             "search_context": context,
             "min_year": min_year,
             "attached_files": state.get("attached_files"),
@@ -1135,20 +1117,6 @@ class ToolsMixin:
                 "tool": "propose_galaxy_run", "arguments": tool_args,
             }]
         return {"content": response.get("text", ""), "state_update": state_update}
-
-    def run_biogpt_tool(self, arguments: Dict[str, Any], state: AgentState) -> Dict[str, Any]:
-        if getattr(self, "_biogpt_subgraph", None) is None:
-            self._biogpt_subgraph = build_biogpt_subgraph(self.biogpt)
-
-        emit_to_user(user=state["user_id"], message="Analyzing biomedical information...", thread_id=state.get("thread_id"))
-        query = arguments.get("query") or state["user_query"]
-        result = self._biogpt_subgraph.invoke({"user_query": query, "attached_files": state.get("attached_files")})
-        response = result.get("biogpt_response") or {}
-        return {
-            "content": response.get("text", ""),
-            "state_update": {"biogpt_response": response},
-            "agent_name": "biogpt_agent",
-        }
 
     def run_retrieve_content(self, arguments: Dict[str, Any], state: AgentState) -> Dict[str, Any]:
         if getattr(self, "_content_graph", None) is None:
