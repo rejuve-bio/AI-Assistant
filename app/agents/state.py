@@ -44,7 +44,6 @@ class AgentState(TypedDict):
     rag_response: Annotated[Optional[Dict[str, Any]], keep_latest]
     galaxy_response: Annotated[Optional[Dict[str, Any]], keep_latest]
     content_retrieval_response: Annotated[Optional[Dict[str, Any]], keep_latest]
-    biogpt_response: Annotated[Optional[Dict[str, Any]], keep_latest]
     hypothesis_response: Annotated[Optional[Dict[str, Any]], keep_latest]
     pubmed_response: Annotated[Optional[Dict[str, Any]], keep_latest]
     consensus_result: Annotated[Optional[Dict[str, Any]], keep_latest]
@@ -52,6 +51,8 @@ class AgentState(TypedDict):
     proposals: Annotated[List[Dict[str, Any]], operator.add]
     proposals_baseline: Optional[int]
     proposals_before_round: Annotated[Optional[int], keep_latest]
+    round_tool_votes: Annotated[List[str], operator.add]
+    votes_before_round: Annotated[Optional[int], keep_latest]
     agents_completed: Annotated[List[str], operator.add]
     loop_iterations: int
     one_round_only: Optional[bool]

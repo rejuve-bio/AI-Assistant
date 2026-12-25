@@ -897,8 +897,14 @@ class Graph:
                 f" IMPORTANT: this structure was built using only these source(s): {', '.join(thread_sources)}. "
                 "Compare the user's question to the structure above -- if they asked about something that "
                 "isn't represented in it (a different entity or relationship type), say so plainly and name "
-                "what's missing, noting it's because the selected source(s) don't cover it. Do not silently "
-                "describe only the part that was included as if that were the whole request."
+                "what's missing. Do NOT assert a specific reason for why it's missing (e.g. 'the selected "
+                "source(s) don't cover it') unless a '(Dropped relationship(s)...)' note elsewhere in this "
+                "result actually says so -- a relationship can be absent from this structure because a "
+                "different available source would need to be added, because no available source models it "
+                "at all, or simply because the query-building step didn't attempt it; these are different "
+                "and you don't actually know which one it is here. If unsure, just say it isn't represented "
+                "in this structure, without claiming to know why. Do not silently describe only the part "
+                "that was included as if that were the whole request."
                 if thread_sources else ""
             )
             unverified_instruction = (

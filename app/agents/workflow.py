@@ -33,6 +33,7 @@ class WorkflowMixin:
         workflow.add_node("seed", self._seed)
         workflow.add_node("orchestrator", self._orchestrator)
         workflow.add_node("run_tool", self._run_tool)
+        workflow.add_node("join", self._join_after_tools)
         workflow.add_node("finalizer", self._finalize_response)
 
         workflow.set_entry_point("seed")
@@ -42,8 +43,7 @@ class WorkflowMixin:
             "orchestrator", self._route_from_orchestrator,
             {"finalizer": "finalizer", "run_tool": "run_tool"},
         )
-        # run_tool routes itself via Command(goto=...) in _run_tool/_next_node_after_tool,
-        # since a shared-state conditional edge can't give parallel tool calls their own routing.
+        workflow.add_edge("join", "orchestrator")
         workflow.add_edge("finalizer", END)
         return workflow
 
@@ -328,7 +328,6 @@ class WorkflowMixin:
             "galaxy_response": RESET,
             "rag_response": RESET,
             "content_retrieval_response": RESET,
-            "biogpt_response": RESET,
             "pubmed_response": RESET,
             "clinical_trials_response": RESET,
         }
@@ -458,6 +457,7 @@ class WorkflowMixin:
         return {
             "messages": [ai_message], "loop_iterations": iterations,
             "proposals_before_round": len(state.get("proposals") or []),
+            "votes_before_round": len(state.get("round_tool_votes") or []),
         }
 
     def _route_from_orchestrator(self, state: AgentState):
@@ -481,14 +481,14 @@ class WorkflowMixin:
         if name not in TOOL_RUNNERS:
             content = f"{UNRESOLVED_MARKER}'{name}' is not a real tool. Available tools: {', '.join(TOOL_RUNNERS)}."
             update = {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=content)]}
-            return Command(update=update, goto=self._next_node_after_tool(name, content, update, state))
+            return self._vote_and_join(name, content, update, state)
 
         violation = grounding_violation(name, arguments, state)
         if violation:
             logger.warning(f"Rejected ungrounded tool call {name}({arguments}): {violation}")
             content = f"{UNRESOLVED_MARKER}{violation}"
             update = {"messages": [ToolMessage(tool_call_id=call_id, name=name, content=content)]}
-            return Command(update=update, goto=self._next_node_after_tool(name, content, update, state))
+            return self._vote_and_join(name, content, update, state)
 
         prior_result = None if name in self._NEVER_CACHE else self._find_prior_tool_result(
             self._recent_messages(state.get("messages") or []), name, arguments
@@ -499,7 +499,7 @@ class WorkflowMixin:
             prior_proposal = self._find_prior_proposal(state, name, arguments)
             if prior_proposal is not None:
                 update["proposals"] = [prior_proposal]
-            return Command(update=update, goto=self._next_node_after_tool(name, prior_result, update, state))
+            return self._vote_and_join(name, prior_result, update, state)
 
         runner = getattr(self, TOOL_RUNNERS[name])
         result = runner(arguments, state)
@@ -516,7 +516,11 @@ class WorkflowMixin:
         if result.get("agent_name"):
             update["agents_completed"] = [result["agent_name"]]
         update["error"] = result.get("error") or ""
-        return Command(update=update, goto=self._next_node_after_tool(name, content, update, state))
+        return self._vote_and_join(name, content, update, state)
+
+    def _vote_and_join(self, name: str, content: Any, update: Dict[str, Any], state: AgentState) -> Command:
+        update["round_tool_votes"] = [self._next_node_after_tool(name, content, update, state)]
+        return Command(update=update, goto="join")
 
     @staticmethod
     def _find_prior_tool_result(messages: list, name: str, arguments: dict):
@@ -556,3 +560,9 @@ class WorkflowMixin:
             logger.info("[STEP] a new proposal just came back -- finalizing instead of looping")
             return "finalizer"
         return "orchestrator"
+
+    def _join_after_tools(self, state: AgentState) -> Dict[str, Any]:
+        votes_before = state.get("votes_before_round") or 0
+        votes = (state.get("round_tool_votes") or [])[votes_before:]
+        logger.info(f"[STEP] join: round {state.get('loop_iterations')} verdict(s) were {votes}")
+        return {}
