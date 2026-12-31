@@ -23,6 +23,7 @@ class MongoManager:
         self.faq_collection = None
         self.hypothesis_collection = None
         self.threads_collection = None
+        self.token_usage_collection = None
         self._connect()
         self._create_indexes()
 
@@ -39,6 +40,7 @@ class MongoManager:
             self.faq_collection = self.db["faq_questions"]
             self.hypothesis_collection = self.db["hypothesis_requests"]
             self.threads_collection = self.db["conversation_threads"]
+            self.token_usage_collection = self.db["user_token_usage"]
 
             logger.info(f"MongoDB connection established to {database_name}")
         except Exception as e:
@@ -71,6 +73,12 @@ class MongoManager:
             # Conversation thread indexes
             self.threads_collection.create_index("thread_id", unique=True)
             self.threads_collection.create_index("user_id")
+
+            # Daily user token usage indexes
+            self.token_usage_collection.create_index(
+                [("user_id", 1), ("date", 1)], unique=True
+            )
+            self.token_usage_collection.create_index("date")
 
             logger.info("MongoDB indexes created successfully")
         except Exception as e:
@@ -941,6 +949,92 @@ class MongoManager:
         except Exception as e:
             logger.error(f"Error updating hypothesis status: {e}")
             return False
+
+    # ==================== TOKEN USAGE METHODS ====================
+
+    def increment_token_usage(
+        self,
+        user_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        total_tokens: int,
+        llm_calls: int,
+        by_model: Optional[dict] = None,
+        increment_requests: int = 1,
+        date_str: Optional[str] = None,
+    ) -> bool:
+        """Atomically increment a user's daily token usage bucket in MongoDB."""
+        try:
+            now = datetime.now(timezone.utc)
+            day = date_str or now.strftime("%Y-%m-%d")
+            inc_fields = {
+                "input_tokens": int(input_tokens),
+                "output_tokens": int(output_tokens),
+                "total_tokens": int(total_tokens),
+                "llm_calls": int(llm_calls),
+                "request_count": int(increment_requests),
+            }
+            for model_key, counts in (by_model or {}).items():
+                inc_fields[f"by_model.{model_key}.input_tokens"] = int(counts.get("input_tokens", 0))
+                inc_fields[f"by_model.{model_key}.output_tokens"] = int(counts.get("output_tokens", 0))
+                inc_fields[f"by_model.{model_key}.total_tokens"] = int(counts.get("total_tokens", 0))
+                inc_fields[f"by_model.{model_key}.llm_calls"] = int(counts.get("llm_calls", 0))
+
+            self.token_usage_collection.update_one(
+                {"user_id": user_id, "date": day},
+                {
+                    "$inc": inc_fields,
+                    "$set": {"updated_at": now},
+                    "$setOnInsert": {"user_id": user_id, "date": day, "created_at": now},
+                },
+                upsert=True,
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"Error incrementing token usage for user {user_id}: {e}")
+            return False
+
+    def get_daily_token_usage(self, user_id: str, date_str: Optional[str] = None) -> dict:
+        """Return a user's token usage for a given UTC day (zeros if no usage recorded yet)."""
+        day = date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        try:
+            doc = self.token_usage_collection.find_one(
+                {"user_id": user_id, "date": day},
+                {"_id": 0},
+            )
+            if doc:
+                return self._format_token_usage_doc(doc, day)
+        except Exception as e:
+            logger.warning(f"Error fetching daily token usage for user {user_id}: {e}")
+        return self._format_token_usage_doc(None, day)
+
+    def get_user_token_usage_history(self, user_id: str, days: int = 30) -> list:
+        """Return recent daily token usage buckets for a user, newest date first."""
+        days = max(1, min(int(days), 365))
+        try:
+            cursor = (
+                self.token_usage_collection.find({"user_id": user_id}, {"_id": 0})
+                .sort("date", -1)
+                .limit(days)
+            )
+            return [self._format_token_usage_doc(doc, doc.get("date")) for doc in cursor]
+        except Exception as e:
+            logger.warning(f"Error fetching token usage history for user {user_id}: {e}")
+            return []
+
+    def _format_token_usage_doc(self, doc: Optional[dict], day: Optional[str]) -> dict:
+        doc = doc or {}
+        updated_at = doc.get("updated_at")
+        return {
+            "date": doc.get("date") or day,
+            "input_tokens": int(doc.get("input_tokens", 0)),
+            "output_tokens": int(doc.get("output_tokens", 0)),
+            "total_tokens": int(doc.get("total_tokens", 0)),
+            "request_count": int(doc.get("request_count", 0)),
+            "llm_calls": int(doc.get("llm_calls", 0)),
+            "by_model": doc.get("by_model", {}),
+            "updated_at": self._iso(updated_at) if updated_at else None,
+        }
 
 
 mongo_db_manager = MongoManager()

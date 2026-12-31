@@ -8,11 +8,20 @@ from dotenv import load_dotenv
 from starlette.concurrency import run_in_threadpool
 
 from app.lib.auth import decode_socket_token
+from app.lib.token_tracker import (
+    check_daily_token_quota,
+    persist_token_usage,
+    start_token_tracking,
+    stop_token_tracking,
+)
 from app.storage.redis import redis_manager
 
 logger = logging.getLogger(__name__)
 
 load_dotenv()
+
+# Keep strong references to background token-persistence tasks until completion.
+_background_tasks: set[asyncio.Task] = set()
 
 # Module-level handles so emit_to_user (called from deep inside synchronous
 # business logic all over the codebase) can reach the running server.
@@ -116,6 +125,15 @@ def register_socket_events(sio_instance, fastapi_app):
 
         logger.info(f"Received question from {user_id} (thread={thread_id}): {query}")
 
+        allowed, used, limit = await run_in_threadpool(check_daily_token_quota, user_id)
+        if not allowed:
+            await sio_instance.emit(
+                "error",
+                {"error": f"Daily token limit exceeded ({used}/{limit} tokens used today)."},
+                room=room,
+            )
+            return
+
         lock_key = thread_id or user_id
         if not redis_manager.acquire_thread_lock(lock_key):
             logger.info(f"Thread {lock_key} is already processing a request — ignoring the concurrent one")
@@ -134,6 +152,7 @@ def register_socket_events(sio_instance, fastapi_app):
             )
             return
 
+        usage, ctx_token = start_token_tracking()
         try:
             ai_assistant = fastapi_app.state.ai_assistant
 
@@ -157,7 +176,12 @@ def register_socket_events(sio_instance, fastapi_app):
             logger.error(f"Error processing question: {e}", exc_info=True)
             await sio_instance.emit("error", {"error": str(e)}, room=room)
         finally:
+            stop_token_tracking(ctx_token)
             redis_manager.release_thread_lock(lock_key)
+            if usage.llm_calls > 0 or usage.total_tokens > 0:
+                task = asyncio.create_task(run_in_threadpool(persist_token_usage, user_id, usage))
+                _background_tasks.add(task)
+                task.add_done_callback(_background_tasks.discard)
 
 
 def _room_for(user, thread_id=None):

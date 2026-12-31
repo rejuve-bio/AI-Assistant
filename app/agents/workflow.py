@@ -470,7 +470,7 @@ class WorkflowMixin:
     _NEVER_CACHE = {
         "propose_galaxy_run", "galaxy_thread_files",
         "galaxy_search", "galaxy_toolshed_search",
-        "galaxy_install_tool", "galaxy_install_status",
+        "galaxy_install_status",
     }
 
     def _run_tool(self, state: AgentState) -> Command:

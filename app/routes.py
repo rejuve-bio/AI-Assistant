@@ -1,7 +1,15 @@
 from typing import List, Optional
 
 from app.lib.auth import token_required, AuthContext
-from fastapi import APIRouter, Depends, Form, File, UploadFile, Query, Request
+from app.lib.token_tracker import (
+    check_daily_token_quota,
+    get_daily_token_limit,
+    persist_token_usage,
+    start_token_tracking,
+    stop_token_tracking,
+    track_tokens,
+)
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, File, UploadFile, Query, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
@@ -29,6 +37,12 @@ _UUID4_RE = re.compile(
 
 def _is_uuid4(value) -> bool:
     return isinstance(value, str) and bool(_UUID4_RE.match(value))
+
+
+def _quota_exceeded_response(used: int, limit: int, legacy: bool = False) -> JSONResponse:
+    msg = f"Daily token limit exceeded ({used}/{limit} tokens used today)."
+    payload = {"error": msg} if legacy else {"text": msg}
+    return JSONResponse(status_code=429, content=payload)
 
 
 def get_ai_assistant(request: Request):
@@ -144,6 +158,7 @@ def _dispatch_query(ai_assistant, question, json_query, uploaded_files, upload_r
 
 @main_router.post("/query")
 def process_query(
+    background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
     question: Optional[str] = Form(None),
@@ -190,22 +205,30 @@ def process_query(
         if thread_id and mongo_db_manager.thread_owner_conflict(thread_id, user_id):
             return JSONResponse(status_code=404, content={"text": "No such thread for this user."})
 
+        allowed, used, limit = check_daily_token_quota(user_id)
+        if not allowed:
+            return _quota_exceeded_response(used, limit, legacy=True)
+
         question_parsed, graph_id, resource, url, json_query_parsed, content_ids = _parse_context(
             {"context": context, "json_query": json_query, "question": question, "query": query}
         )
 
-        upload_results = []
-        if uploaded_files:
-            upload_results, content_ids = _handle_uploads(uploaded_files, ai_assistant, user_id, content_ids)
+        with track_tokens() as usage:
+            try:
+                upload_results = []
+                if uploaded_files:
+                    upload_results, content_ids = _handle_uploads(uploaded_files, ai_assistant, user_id, content_ids)
 
-        if content_ids and thread_id:
-            mongo_db_manager.add_thread_content_ids(thread_id, user_id, content_ids)
-        elif thread_id:
-            remembered = mongo_db_manager.get_thread_content_ids(thread_id, user_id)
-            if remembered:
-                content_ids = remembered
+                if content_ids and thread_id:
+                    mongo_db_manager.add_thread_content_ids(thread_id, user_id, content_ids)
+                elif thread_id:
+                    remembered = mongo_db_manager.get_thread_content_ids(thread_id, user_id)
+                    if remembered:
+                        content_ids = remembered
 
-        return _dispatch_query(ai_assistant, question_parsed, json_query_parsed, uploaded_files, upload_results, content_ids, user_id, auth.token, graph_id, resource, url, resume, thread_id, client_message_id)
+                return _dispatch_query(ai_assistant, question_parsed, json_query_parsed, uploaded_files, upload_results, content_ids, user_id, auth.token, graph_id, resource, url, resume, thread_id, client_message_id)
+            finally:
+                background_tasks.add_task(persist_token_usage, user_id, usage)
     except Exception as e:
         logger.error(f"Exception: {e}")
         traceback.print_exc()
@@ -594,6 +617,7 @@ def handle_hypothesis_faq(auth_token, ai_assistant):
 
 @main_router.get("/faq")
 def get_faq_intro(
+    background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
     context: Optional[str] = Query(None),
@@ -603,7 +627,14 @@ def get_faq_intro(
     """
     try:
         if context == "hypothesis":
-            return handle_hypothesis_faq(auth.token, ai_assistant)
+            allowed, used, limit = check_daily_token_quota(auth.user_id)
+            if not allowed:
+                return _quota_exceeded_response(used, limit, legacy=True)
+            with track_tokens() as usage:
+                try:
+                    return handle_hypothesis_faq(auth.token, ai_assistant)
+                finally:
+                    background_tasks.add_task(persist_token_usage, auth.user_id, usage)
 
         questions = mongo_db_manager.get_all_faq_questions(context)
         question_list = [
@@ -888,6 +919,7 @@ async def post_v1_files(
 @main_router.post("/v1/query")
 async def post_v1_query(
     request: Request,
+    background_tasks: BackgroundTasks,
     auth: AuthContext = Depends(token_required),
     ai_assistant=Depends(get_ai_assistant),
 ):
@@ -1009,6 +1041,10 @@ async def post_v1_query(
                 idx = next((i for i, m in enumerate(doc["messages"]) if m.get("client_message_id") == client_message_id), len(doc["messages"]) - 1)
                 return JSONResponse(status_code=200, content=_format_v1_message(thread_id, doc["messages"][idx], idx))
 
+        allowed, used, limit = await run_in_threadpool(check_daily_token_quota, user_id)
+        if not allowed:
+            return _quota_exceeded_response(used, limit, legacy=False)
+
         opening_context = None
         if is_new_thread and context:
             opening_context = mongo_db_manager.set_thread_context(
@@ -1018,6 +1054,7 @@ async def post_v1_query(
         if not redis_manager.acquire_thread_lock(thread_id):
             return JSONResponse(status_code=409, content={"text": "A reply is already in progress in this thread."})
 
+        usage, ctx_token = start_token_tracking()
         try:
             agent_response = await run_in_threadpool(
                 ai_assistant.agent,
@@ -1026,17 +1063,19 @@ async def post_v1_query(
                 thread_id=thread_id, propose_only=True,
                 attached_files=resolved_files,
             )
+
+            quick_replies = None
+            if agent_response.get("json_format"):
+                quick_replies = _generate_quick_replies(
+                    ai_assistant.basic_llm, question, agent_response.get("text", "")
+                ) or None
         except Exception as e:
             logger.error(f"/v1/query failed: {e}", exc_info=True)
             return JSONResponse(status_code=502, content={"text": f"The model or a tool failed: {e}"})
         finally:
+            stop_token_tracking(ctx_token)
             redis_manager.release_thread_lock(thread_id)
-
-        quick_replies = None
-        if agent_response.get("json_format"):
-            quick_replies = _generate_quick_replies(
-                ai_assistant.basic_llm, question, agent_response.get("text", "")
-            ) or None
+            background_tasks.add_task(persist_token_usage, user_id, usage)
 
         ai_assistant._record_thread_turn(
             thread_id, user_id, question, agent_response,
@@ -1241,6 +1280,28 @@ def delete_thread_message(
     except Exception as e:
         logger.error(f"Error deleting message {message_id} in thread {thread_id}: {e}")
         return JSONResponse(status_code=502, content={"text": f"Error deleting message: {e}"})
+
+
+@main_router.get("/v1/usage")
+def get_user_usage(
+    auth: AuthContext = Depends(token_required),
+    days: int = Query(30, ge=1, le=365),
+):
+    """Return today's and recent daily token usage (plus configured daily quota, if any)."""
+    try:
+        today = mongo_db_manager.get_daily_token_usage(auth.user_id)
+        history = mongo_db_manager.get_user_token_usage_history(auth.user_id, days=days)
+        limit = get_daily_token_limit()
+        return JSONResponse(status_code=200, content={
+            "user_id": auth.user_id,
+            "daily_limit": limit if limit > 0 else None,
+            "remaining_tokens": max(0, limit - today["total_tokens"]) if limit > 0 else None,
+            "today": today,
+            "history": history,
+        })
+    except Exception as e:
+        logger.error(f"Error getting token usage for user {auth.user_id}: {e}")
+        return JSONResponse(status_code=502, content={"text": f"Error getting usage: {e}"})
 
 
 @main_router.get("/")

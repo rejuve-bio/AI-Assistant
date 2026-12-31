@@ -1,5 +1,5 @@
 import logging
-from app.llm_handle.llm_models import get_llm_model
+from app.llm_handle.llm_models import get_llm_model, record_gemini_response_usage
 from app.prompts.rag_prompts import (
     KEYWORDS_PROMPT,
     TOPICS_PROMPT,
@@ -25,6 +25,11 @@ class ContentAnalyzer:
             ):
                 # For Gemini models
                 response = self.llm_model.model.generate_content(prompt)
+                record_gemini_response_usage(
+                    getattr(self.llm_model, "model_provider", "gemini"),
+                    getattr(self.llm_model, "model_name", None),
+                    response,
+                )
                 return response.text
             elif hasattr(self.llm_model, "generate"):
                 # For OpenAI models
