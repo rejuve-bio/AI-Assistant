@@ -101,6 +101,12 @@ class WorkflowMixin:
                     name = r.get("name") or (summary or {}).get("name") or rid
                     content_type = r.get("content_type") or (summary or {}).get("content_type") or ""
                     size = r.get("size") if r.get("size") is not None else (summary or {}).get("size")
+                    genome_build = r.get("genome_build")
+                    build_note = (
+                        f", genome build: {genome_build} (from {r.get('build_source') or 'file metadata'}, "
+                        "authoritative -- don't infer/guess a different build from columns or coordinates)"
+                        if genome_build else ""
+                    )
                     if summary and summary.get("first_lines"):
                         cols = ", ".join(summary.get("columns") or []) or "none detected"
                         preview_lines = summary["first_lines"]
@@ -118,7 +124,7 @@ class WorkflowMixin:
                         )
                         if full_text:
                             lines.append(
-                                f"- file {rid} ({name}), columns: {cols}, "
+                                f"- file {rid} ({name}){build_note}, columns: {cols}, "
                                 f"{line_estimate} lines{count_note}, full content:\n{full_text}"
                             )
                         else:
@@ -130,7 +136,7 @@ class WorkflowMixin:
                             )
                             preview_text = "\n".join(preview_lines)
                             lines.append(
-                                f"- file {rid} ({name}), columns: {cols}, "
+                                f"- file {rid} ({name}){build_note}, columns: {cols}, "
                                 f"~{line_estimate} lines{count_note}{trunc}, content:\n{preview_text}"
                             )
                     else:
@@ -541,7 +547,7 @@ class WorkflowMixin:
                 return {"kind": entry["kind"], "data": entry["data"]}
         return None
 
-    _NEEDS_SYNTHESIS = {"galaxy_search", "search_literature"}
+    _NEEDS_SYNTHESIS = {"galaxy_search", "search_literature", "search_file_content"}
 
     def _next_node_after_tool(self, name: str, content: Any, update: Dict[str, Any], state: AgentState) -> str:
         just_rejected = isinstance(content, str) and content.startswith(UNRESOLVED_MARKER)

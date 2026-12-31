@@ -975,9 +975,12 @@ async def post_v1_query(
                     if not remote:
                         return JSONResponse(status_code=400, content={"text": f"No such file '{file_id}' for this user."})
                     summary = ai_assistant.file_service.get_summary(auth.token, file_id)
+                    genome_data = remote.get("genome_data") or {}
                     resolved_files.append({
                         "id": file_id, "name": remote.get("name") or file_id,
                         "content_type": remote.get("content_type"), "size": remote.get("size"),
+                        "genome_build": genome_data.get("build"),
+                        "build_source": genome_data.get("build_source"),
                         "summary": summary,
                     })
                     continue
@@ -999,7 +1002,10 @@ async def post_v1_query(
                 for f in resolved_files:
                     mongo_db_manager.add_context_resource(
                         thread_id, user_id, "file", f["id"],
-                        extra={"name": f.get("name"), "content_type": f.get("content_type"), "size": f.get("size")},
+                        extra={
+                            "name": f.get("name"), "content_type": f.get("content_type"), "size": f.get("size"),
+                            "genome_build": f.get("genome_build"), "build_source": f.get("build_source"),
+                        },
                     )
 
         if client_message_id:
