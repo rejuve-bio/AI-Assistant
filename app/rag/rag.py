@@ -439,6 +439,72 @@ class RAG:
             "truncated": truncated,
         }
 
+    _SEARCH_RAW_FILE_MAX_BYTES = 20_000_000
+    _SEARCH_RAW_FILE_MAX_MATCHES = 5
+
+    def search_raw_file_content(self, content_id, user_id, search_value, column=None):
+        record = mongo_db_manager.get_content_file_by_id(user_id, content_id)
+        if not record:
+            return None
+
+        filename = record.get("filename") or content_id
+        file_path = record.get("file_path")
+        if not file_path or not os.path.exists(file_path):
+            return {"name": filename, "readable": False}
+
+        base, ext = os.path.splitext(filename.lower())
+        gzipped = ext == ".gz"
+        real_ext = os.path.splitext(base)[1] if gzipped else ext
+        if real_ext not in RAW_FILE_TEXT_EXTENSIONS:
+            return {"name": filename, "readable": False}
+
+        needle = search_value.strip().lower()
+        matches = []
+        truncated = False
+        bytes_read = 0
+        try:
+            opener = gzip.open if gzipped else open
+            with opener(file_path, "rt", encoding="utf-8", errors="replace") as f:
+                header = f.readline()
+                bytes_read += len(header.encode("utf-8", errors="ignore"))
+                header_stripped = header.rstrip("\n")
+                columns, delimiter = None, None
+                for cand in ("\t", ","):
+                    parts = header_stripped.split(cand)
+                    if len(parts) > 1:
+                        columns, delimiter = parts, cand
+                        break
+
+                col_index = None
+                if delimiter and column:
+                    if column not in (columns or []):
+                        return {"name": filename, "readable": True, "bad_column": True, "columns": columns}
+                    col_index = columns.index(column)
+
+                # the header row itself can also be a plain-text match candidate
+                if not (delimiter and col_index is not None) and needle in header_stripped.lower():
+                    matches.append(header_stripped)
+
+                for line in f:
+                    bytes_read += len(line.encode("utf-8", errors="ignore"))
+                    if bytes_read > self._SEARCH_RAW_FILE_MAX_BYTES:
+                        truncated = True
+                        break
+                    stripped = line.rstrip("\n")
+                    if delimiter and col_index is not None:
+                        parts = stripped.split(delimiter)
+                        if len(parts) > col_index and parts[col_index].strip().lower() == needle:
+                            matches.append(dict(zip(columns, parts)))
+                    elif needle in stripped.lower():
+                        matches.append(stripped)
+                    if len(matches) >= self._SEARCH_RAW_FILE_MAX_MATCHES:
+                        break
+        except Exception as e:
+            logger.warning(f"Could not search raw file {content_id}: {e}")
+            return {"name": filename, "readable": False}
+
+        return {"name": filename, "readable": True, "matches": matches, "truncated": truncated}
+
     def save_web_content(self, url, user_id):
         try:
             return_response = {"text": None, "resource": {}}

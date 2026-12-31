@@ -216,12 +216,14 @@ class LocalModel(LLMInterface):
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        response = self.client.chat.completions.create(
-            model=self.model_name,
-            messages=messages,
-            temperature=0,
-            max_tokens=1000,
-        )
+        completion_kwargs = {
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": 0,
+        }
+        if self.model_name != "gemma4":
+            completion_kwargs["max_tokens"] = 1000
+        response = self.client.chat.completions.create(**completion_kwargs)
         content = response.choices[0].message.content
         json_content = self._extract_json_from_codeblock(content)
         try:

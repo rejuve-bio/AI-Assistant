@@ -92,9 +92,9 @@ TOOL_SPECS = [
             "platform do'), even if the wording sounds biology-related just "
             "because of the name. NEVER answer such a question directly from "
             "your own general knowledge -- always call this first, and never "
-            "use search_literature/run_biogpt for this (they search PubMed/"
-            "ClinicalTrials/general biomedical knowledge, not this platform's "
-            "own information, and will return irrelevant results)."
+            "use search_literature for this (it searches PubMed/ClinicalTrials/"
+            "general biomedical knowledge, not this platform's own "
+            "information, and will return irrelevant results)."
         ),
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "the question about Rejuve.Bio, in the user's own words"},
@@ -143,13 +143,13 @@ TOOL_SPECS = [
             "for an example/candidate/real lead variant for a project "
             "already matched earlier in this thread (e.g. 'give me an "
             "example lead variant I can use', 'what variants are available "
-            "for this project'). NEVER use search_literature or run_biogpt "
-            "to guess a variant for an existing project -- a variant from "
-            "general biomedical knowledge is very unlikely to be one of "
-            "this specific project's own analyzed credible sets, so it "
-            "would fail to match anyway. Only reach for search_literature/"
-            "run_biogpt afterward, to describe one of THESE real variants "
-            "in more depth once the user has picked one."
+            "for this project'). NEVER use search_literature to guess a "
+            "variant for an existing project -- a variant from general "
+            "biomedical knowledge is very unlikely to be one of this "
+            "specific project's own analyzed credible sets, so it would "
+            "fail to match anyway. Only reach for search_literature "
+            "afterward, to describe one of THESE real variants in more "
+            "depth once the user has picked one."
         ),
         "parameters": {"type": "object", "properties": {
             "project_id": {"type": "string", "description": "ONLY the project's real database id (e.g. a long hex/ObjectId string like '6a2ec66760333bb84216b4f6'), never a phenotype or project display name like 'obesity' -- that is NOT an id and will fail to look up. If you don't have that exact real id string memorized from an earlier tool result, OMIT this argument entirely; it then auto-resolves to whichever GWAS project was already matched earlier in this thread."},
@@ -392,22 +392,6 @@ TOOL_SPECS = [
         }, "required": ["target_type", "target_id"]},
     },
     {
-        "name": "run_biogpt",
-        "description": (
-            "Ask the fine-tuned BioGPT model a direct biomedical question, "
-            "from its own general training -- never a source of the "
-            "assistant's own stored GWAS project data. Do NOT use this to "
-            "name a 'real'/'example' lead variant for one of the "
-            "assistant's own GWAS projects (use list_lead_variants for "
-            "that instead) -- a variant BioGPT names from general "
-            "knowledge is very unlikely to be one of that project's own "
-            "analyzed credible sets."
-        ),
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "the biomedical question"},
-        }, "required": ["query"]},
-    },
-    {
         "name": "retrieve_content",
         "description": (
             "Retrieve content already attached to this conversation -- an existing "
@@ -415,11 +399,40 @@ TOOL_SPECS = [
             "processed for retrieval), or URLs. Do NOT call this for a plain attached or "
             "ticked file whose content already appears directly in a context note (e.g. "
             "a CSV/TXT/JSON file) -- answer from that note instead, this tool finds "
-            "nothing for those and will just waste a round."
+            "nothing for those and will just waste a round. If the note's preview doesn't "
+            "actually contain what's being asked about (e.g. a specific row/value in a "
+            "large file), use search_file_content instead, not this tool."
         ),
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "what's being asked about the attached content"},
         }, "required": ["query"]},
+    },
+    {
+        "name": "search_file_content",
+        "description": (
+            "Search a specific attached file's REAL content for an exact value or term, "
+            "when a question needs something from that file that isn't already visible "
+            "in its context-note preview -- e.g. the exact value in the row for a "
+            "specific rsID/gene/position that wasn't among the first lines shown there. "
+            "Works for both shapes of file: for a tabular file (CSV/TSV/GWAS sumstats), "
+            "pass `column` for an exact match on a named column (e.g. column='SNP', "
+            "search_value='rs10401969'); for a plain-text file, omit `column` for a "
+            "substring search instead. Returns the real matching row/line(s), or says "
+            "plainly that nothing matched within what could be searched -- NEVER "
+            "substitute outside/general knowledge for a value this tool couldn't find; "
+            "tell the user it wasn't found in the file instead. Do NOT call this for "
+            "anything already visible in the file's context-note preview -- answer from "
+            "that directly, this would just waste a round. When MULTIPLE files are "
+            "attached, use the context note's visible columns/format to pick the one(s) "
+            "that plausibly hold what's being asked (e.g. only one has the right column "
+            "name) and call this once per plausible candidate -- never guess a single "
+            "file arbitrarily when more than one could contain the answer."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "file_id": {"type": "string", "description": "the real file id, exactly as shown in the thread's context note (e.g. 'f_...')."},
+            "search_value": {"type": "string", "description": "the exact value/ID/term to find (e.g. an rsID, a gene symbol, a position)."},
+            "column": {"type": "string", "description": "for a tabular file, the exact column name (as listed in the context note) to match search_value against. Omit for a plain substring search."},
+        }, "required": ["file_id", "search_value"]},
     },
     {
         "name": "explain_resource",
@@ -484,8 +497,8 @@ TOOL_RUNNERS = {
     "galaxy_thread_files": "run_galaxy_thread_files",
     "galaxy_validate": "run_galaxy_validate",
     "propose_galaxy_run": "run_propose_galaxy",
-    "run_biogpt": "run_biogpt_tool",
     "retrieve_content": "run_retrieve_content",
+    "search_file_content": "run_search_file_content",
     "kg_overview": "run_kg_overview",
     "explain_resource": "run_explain_resource",
     "ask_human": "run_ask_human",
@@ -1196,6 +1209,125 @@ class ToolsMixin:
             "content": combined_text or "No relevant content found.",
             "state_update": {"content_retrieval_response": response},
             "agent_name": "content_retrieval_agent",
+        }
+
+    _SEARCH_FILE_CONTENT_MAX_BYTES = 20_000_000
+
+    def run_search_file_content(self, arguments: Dict[str, Any], state: AgentState) -> Dict[str, Any]:
+        file_id = arguments.get("file_id")
+        search_value = arguments.get("search_value")
+        column = arguments.get("column")
+        if not file_id or not search_value:
+            return {"content": "search_file_content needs both a file_id and a search_value."}
+
+        user_id = state["user_id"]
+        token = state.get("token")
+        emit_to_user(
+            user=user_id, message="Searching the file's real content...",
+            thread_id=state.get("thread_id"),
+        )
+
+        # Files uploaded through this backend's own simple attach path (no
+        # external file service involved) are stored on local disk -- try that
+        # first, since it's cheaper and doesn't depend on another service.
+        local = self.rag.search_raw_file_content(file_id, user_id, search_value, column=column)
+        if local is not None:
+            if not local.get("readable"):
+                return {"content": f"Couldn't read file {file_id}'s content to search it."}
+            if local.get("bad_column"):
+                cols = local.get("columns") or []
+                return {
+                    "content": (
+                        f"'{column}' isn't one of this file's real columns "
+                        f"({', '.join(cols)}) -- pick one of those, or omit "
+                        "column for a plain substring search instead."
+                    )
+                }
+            return self._format_file_search_result(
+                file_id, search_value, local.get("matches") or [], local.get("truncated", False)
+            )
+
+        summary = self.file_service.get_summary(token, file_id)
+        columns = (summary or {}).get("columns") or []
+        max_bytes = self._SEARCH_FILE_CONTENT_MAX_BYTES
+        content = self.file_service.get_content(token, file_id, max_bytes=max_bytes)
+        if not content:
+            return {"content": f"Couldn't read file {file_id}'s content to search it."}
+
+        lines = content.splitlines()
+        truncated = len(content.encode("utf-8", errors="ignore")) >= max_bytes - 1
+
+        delimiter = None
+        col_index = None
+        if columns and lines:
+            header = lines[0]
+            for cand in ("\t", ","):
+                if len(header.split(cand)) == len(columns):
+                    delimiter = cand
+                    break
+            if delimiter and column:
+                try:
+                    col_index = columns.index(column)
+                except ValueError:
+                    return {
+                        "content": (
+                            f"'{column}' isn't one of this file's real columns "
+                            f"({', '.join(columns)}) -- pick one of those, or omit "
+                            "column for a plain substring search instead."
+                        )
+                    }
+
+        needle = search_value.strip().lower()
+        matches = []
+        if delimiter and col_index is not None:
+            for line in lines[1:]:
+                parts = line.split(delimiter)
+                if len(parts) > col_index and parts[col_index].strip().lower() == needle:
+                    matches.append(dict(zip(columns, parts)))
+                    if len(matches) >= 5:
+                        break
+        else:
+            for line in lines:
+                if needle in line.lower():
+                    matches.append(line)
+                    if len(matches) >= 5:
+                        break
+
+        return self._format_file_search_result(file_id, search_value, matches, truncated)
+
+    @staticmethod
+    def _format_file_search_result(file_id: str, search_value: str, matches: list, truncated: bool) -> Dict[str, Any]:
+        if matches:
+            formatted_rows = []
+            for m in matches:
+                if isinstance(m, dict):
+                    formatted_rows.append(", ".join(f"{k}={v}" for k, v in m.items()))
+                else:
+                    formatted_rows.append(str(m))
+            formatted = "\n".join(formatted_rows)
+            return {
+                "content": (
+                    f"Found {len(matches)} real matching row(s)/line(s) in file {file_id} "
+                    f"for '{search_value}':\n{formatted}\n\n"
+                    "Answer the user's question in a plain sentence using these real "
+                    "values -- do not just repeat this raw listing verbatim."
+                )
+            }
+
+        if truncated:
+            note = (
+                " -- this only searched part of the file (it's larger than what could be "
+                "scanned in one call), so this does NOT prove the value doesn't exist "
+                "anywhere in the file"
+            )
+        else:
+            note = " -- this searched the file's full content"
+        return {
+            "content": (
+                f"No row/line matching '{search_value}' was found in file {file_id}{note}. "
+                "Do not substitute an outside/general-knowledge value for this -- tell the "
+                "user plainly that it wasn't found."
+            )
         }
 
     def run_ask_human(self, arguments: Dict[str, Any], state: AgentState) -> Dict[str, Any]:
